@@ -438,7 +438,7 @@ describe('#ipfs-use-case', () => {
       uut.config.maxPinSize = 100
       sandbox.stub(uut, '_getCidWithTimeout').resolves(1000)
       sandbox.stub(uut, 'validateSizeAndPayment').resolves(true)
-      // Both mirror stages fail: PIN-CID, then the upload fallback.
+      // The upload fails immediately: no PIN-CID attempt, no gateway verify.
       const fetchStub = sandbox.stub(uut, 'fetch').rejects(new Error('network down'))
       sandbox.stub(uut, '_sleep').resolves()
 
@@ -458,7 +458,7 @@ describe('#ipfs-use-case', () => {
       assert.equal(pin.lighthouseStatus, 'error')
       // Once for the pin record, once for the mirror status.
       assert.equal(saveCount, 2)
-      assert.equal(fetchStub.callCount, 2)
+      assert.equal(fetchStub.callCount, 1)
     })
 
     it('should return false and record failure when download queue throws', async () => {
