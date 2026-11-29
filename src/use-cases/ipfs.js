@@ -29,6 +29,62 @@ import config from '../../config/index.js'
 import LocalPinsEntity from '../entities/local-pins.js'
 import { sumSatsToPayout, validatePayment, normalizeAddress } from './bch-payment.js'
 
+// Lighthouse mirror defaults. The query string reproduces the exact CIDv1 /
+// raw-leaves wrapping-directory import used by our local Helia node, so
+// Lighthouse reports the same CID we issued.
+const LIGHTHOUSE_DEFAULT_UPLOAD_URL = 'https://upload.lighthouse.storage'
+const LIGHTHOUSE_DEFAULT_GATEWAY = 'https://gateway.lighthouse.storage/ipfs/'
+const LIGHTHOUSE_DEFAULT_VERIFY_ATTEMPTS = 3
+const LIGHTHOUSE_DEFAULT_VERIFY_DELAY_MS = 2000
+const LIGHTHOUSE_ADD_QUERY =
+  'wrap-with-directory=true&cid-version=1&raw-leaves=true&pin=true'
+
+function trimTrailingSlash (url) {
+  return String(url).replace(/\/+$/, '')
+}
+
+function ensureTrailingSlash (url) {
+  const value = String(url)
+  return value.endsWith('/') ? value : `${value}/`
+}
+
+// Parse one line of the newline-delimited /api/v0/add response. `undefined`
+// marks a blank or malformed line to skip.
+function parseAddLine (line) {
+  if (!line.trim()) return undefined
+  try {
+    return JSON.parse(line)
+  } catch {
+    return undefined
+  }
+}
+
+// The CID of one add-response entry, under either field name.
+function entryCid (entry) {
+  return entry.Hash ?? entry.cid ?? null
+}
+
+// The wrapping directory is the add-response entry with no name.
+function isWrappingDirectory (entry) {
+  return entry.Name === '' || entry.path === ''
+}
+
+// IPFS's /api/v0/add returns newline-delimited JSON, one line per added item.
+// With wrap-with-directory the wrapping directory is the entry with no name.
+// Fall back to the last named entry for a single-file (unwrapped) response.
+function parseAddedCid (text) {
+  let fallback = null
+  for (const line of String(text).split('\n')) {
+    const entry = parseAddLine(line)
+    if (entry === undefined) continue
+    const cid = entryCid(entry)
+    if (!cid) continue
+    if (isWrappingDirectory(entry)) return cid
+    fallback = cid
+  }
+  return fallback
+}
+
 class IpfsUseCases {
   constructor (localConfig = {}) {
     // console.log('User localConfig: ', localConfig)
@@ -58,6 +114,9 @@ class IpfsUseCases {
     }
     this.fs = fs
     this.bchjs = this.wallet.bchjs
+    // Bound so tests can stub the HTTP layer. Lighthouse mirroring uses the
+    // global fetch available in Node >= 18; no extra runtime dependency.
+    this.fetch = globalThis.fetch.bind(globalThis)
     this.retryQueue = new RetryQueue({
       concurrency: config.pinRetryDownloadConcurrency || 10,
       // Note: RetryQueue ignores attempts: 0 (falsy); forced to 0 below.
@@ -92,6 +151,16 @@ class IpfsUseCases {
     this.getPinClaims = this.getPinClaims.bind(this)
     this.getUnprocessedPins = this.getUnprocessedPins.bind(this)
     this.pinLocalFile = this.pinLocalFile.bind(this)
+    this._mirrorToLighthouse = this._mirrorToLighthouse.bind(this)
+    this._lighthouseUpload = this._lighthouseUpload.bind(this)
+    this._lighthouseFetch = this._lighthouseFetch.bind(this)
+    this._lighthouseVerify = this._lighthouseVerify.bind(this)
+    this._lighthouseVerifyOnce = this._lighthouseVerifyOnce.bind(this)
+    this._lighthouseGatewayUrl = this._lighthouseGatewayUrl.bind(this)
+    this._parseAddedCid = this._parseAddedCid.bind(this)
+    this._lighthouseResponseCid = this._lighthouseResponseCid.bind(this)
+    this._sleep = this._sleep.bind(this)
+    this._errMessage = this._errMessage.bind(this)
 
     // State
     this.pinTracker = {} // track promises for pinning content
@@ -464,6 +533,9 @@ class IpfsUseCases {
         pinData.fileSize = parseInt(fileSize)
         await pinData.save()
 
+        // Optional mirror to Lighthouse. Best-effort: never fails the local pin.
+        await this._mirrorToLighthouse(cid, fileSize, pinData)
+
         // DHT announce is an optimization. A failure here must not undo the record.
         await this._provideCid(cid, cidClass)
       } else {
@@ -547,6 +619,233 @@ class IpfsUseCases {
       const message = err && err.message ? err.message : err
       console.warn(`Could not provide CID ${cid} to the DHT: ${message}`)
     }
+  }
+
+  // Optional: mirror a successfully pinned CID to Lighthouse, a third-party
+  // IPFS + Filecoin pinning service with its own public gateways.
+  //
+  // This node is typically behind a NAT and is not a public gateway, so a file
+  // pinned only here is not reliably retrievable through public IPFS gateways.
+  // Mirroring gives it a second, publicly reachable home.
+  //
+  // Disabled unless LIGHTHOUSE_API_KEY (config.lighthouseApiKey) is set: with no
+  // key this returns null immediately, makes no HTTP call and changes nothing.
+  //
+  // The mirror uploads the bytes from the local blockstore to Lighthouse's
+  // kubo-compatible /api/v0/add endpoint. PIN-CID is deliberately not used:
+  // Lighthouse fetches the CID from the IPFS network, and this NAT'd node's
+  // provide may not have propagated, so the fetch is unreliable. Uploading the
+  // bytes with the same wrapping-directory options reproduces the CID we
+  // issued. The returned CID is compared with ours, then the copy is verified
+  // through the Lighthouse gateway before success is recorded.
+  //
+  // This method never throws. A mirror failure is logged as a warning and
+  // recorded on the pin model; it can not fail or roll back the local pin.
+  //
+  // Returns null when disabled, otherwise { status, lighthouseCid } where
+  // status is 'uploaded' or 'error'.
+  async _mirrorToLighthouse (cid, fileSize, pinData = null) {
+    const apiKey = this.config.lighthouseApiKey
+    // Feature is fully optional. No key set -> nothing happens.
+    if (!apiKey) return null
+
+    let result = { status: 'error' }
+    const filename = pinData && pinData.filename ? pinData.filename : undefined
+
+    try {
+      const reportedCid = await this._lighthouseUpload(cid, filename, apiKey)
+      // A different CID means Lighthouse imported different bytes: do not claim
+      // success for a copy that does not match the pin claim.
+      if (reportedCid && reportedCid !== cid) {
+        throw new Error(`Lighthouse reported CID ${reportedCid}, expected ${cid}`)
+      }
+
+      await this._lighthouseVerify(cid, filename, fileSize)
+      result = { status: 'uploaded', lighthouseCid: cid }
+      console.log(`Mirrored ${cid} to Lighthouse (${fileSize} bytes) and verified it via the gateway.`)
+    } catch (err) {
+      console.warn(`Could not mirror ${cid} to Lighthouse: ${this._errMessage(err)}`)
+      result = { status: 'error' }
+    }
+
+    // Best-effort: record the mirror result on the pin model. A failure here
+    // must not affect the local pin either.
+    if (pinData) {
+      try {
+        pinData.lighthouseStatus = result.status
+        if (result.lighthouseCid) pinData.lighthouseCid = result.lighthouseCid
+        if (typeof pinData.save === 'function') await pinData.save()
+      } catch (err) {
+        console.warn(`Could not record Lighthouse status for ${cid}: ${this._errMessage(err)}`)
+      }
+    }
+
+    return result
+  }
+
+  // Upload bytes that are already in the local blockstore.
+  //
+  // Source: https://docs.lighthouse.storage/how-to/upload-data/file
+  //   POST https://upload.lighthouse.storage/api/v0/add
+  //     ?wrap-with-directory=true&cid-version=1&raw-leaves=true&pin=true
+  //   Authorization: Bearer <API key>
+  //   multipart/form-data with a single 'file' field
+  //   response: newline-delimited JSON, one entry per added item
+  //
+  // Uses the global fetch + FormData (Node >= 18) to avoid a new dependency.
+  // Returns the CID carried by the response, if any.
+  async _lighthouseUpload (cid, filename, apiKey) {
+    const helia = this.adapters.ipfs.ipfs
+
+    const chunks = []
+    for await (const chunk of helia.fs.cat(cid)) {
+      chunks.push(chunk)
+    }
+    if (!chunks.length) {
+      throw new Error('no bytes found in the local blockstore')
+    }
+    const fileBuf = Buffer.concat(
+      chunks.map(chunk => (Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+    )
+
+    const formData = new globalThis.FormData()
+    const blob = new globalThis.Blob([fileBuf])
+    formData.set('file', blob, filename || `${cid}.bin`)
+
+    const uploadUrl = trimTrailingSlash(
+      this.config.lighthouseUploadUrl || LIGHTHOUSE_DEFAULT_UPLOAD_URL
+    )
+    const body = await this._lighthouseFetch(
+      `${uploadUrl}/api/v0/add?${LIGHTHOUSE_ADD_QUERY}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        body: formData
+      },
+      'upload'
+    )
+
+    return this._lighthouseResponseCid(body)
+  }
+
+  // POST to a Lighthouse endpoint, retrying once on a transient failure
+  // (HTTP 429 or 5xx) after a short delay. Returns the response body as text
+  // and throws on any other error, or once the retry is exhausted.
+  async _lighthouseFetch (url, options, label) {
+    const maxAttempts = 2
+    let status = null
+    let body = ''
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const response = await this.fetch(url, options)
+      if (response.ok) {
+        return await response.text()
+      }
+
+      status = response.status
+      try {
+        body = (await response.text()).slice(0, 200)
+      } catch {
+        body = ''
+      }
+
+      const transient = status === 429 || status >= 500
+      if (transient && attempt < maxAttempts) {
+        console.warn(`Lighthouse ${label} returned HTTP ${status}. Retrying once.`)
+        await this._sleep(2000)
+        continue
+      }
+      break
+    }
+
+    const err = new Error(
+      `Lighthouse ${label} failed with HTTP ${status}${body ? `: ${body}` : ''}`
+    )
+    err.status = status
+    throw err
+  }
+
+  // Confirm the gateway serves the file we just uploaded, retrying briefly
+  // while the CDN propagates the new CID. Throws once all attempts fail.
+  async _lighthouseVerify (cid, filename, sizeBytes) {
+    const attempts = Number.isFinite(this.config.lighthouseVerifyAttempts)
+      ? this.config.lighthouseVerifyAttempts
+      : LIGHTHOUSE_DEFAULT_VERIFY_ATTEMPTS
+    const delayMs = Number.isFinite(this.config.lighthouseVerifyDelayMs)
+      ? this.config.lighthouseVerifyDelayMs
+      : LIGHTHOUSE_DEFAULT_VERIFY_DELAY_MS
+    const url = this._lighthouseGatewayUrl(cid, filename)
+    let reason = 'no response'
+
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      reason = await this._lighthouseVerifyOnce(url, sizeBytes)
+      if (reason === null) return true
+      if (attempt < attempts) await this._sleep(delayMs)
+    }
+
+    throw new Error(`Lighthouse gateway could not retrieve ${cid}: ${reason}`)
+  }
+
+  // Returns null when the file is retrievable, or a reason string when it is not.
+  // Content-length is only compared when the gateway actually supplies it.
+  async _lighthouseVerifyOnce (url, sizeBytes) {
+    try {
+      const response = await this.fetch(url, { method: 'HEAD' })
+      if (!response.ok) return `HTTP ${response.status}`
+
+      const header =
+        response.headers && typeof response.headers.get === 'function'
+          ? response.headers.get('content-length')
+          : null
+      if (
+        header !== null &&
+        header !== undefined &&
+        header !== '' &&
+        Number.isFinite(Number(sizeBytes)) &&
+        Number(header) !== Number(sizeBytes)
+      ) {
+        return `content-length ${header}, expected ${sizeBytes}`
+      }
+      return null
+    } catch (err) {
+      return this._errMessage(err)
+    }
+  }
+
+  // Build the gateway URL for a CID. The configured base already includes the
+  // gateway path (default: https://gateway.lighthouse.storage/ipfs/).
+  _lighthouseGatewayUrl (cid, filename) {
+    const base = ensureTrailingSlash(
+      this.config.lighthouseGateway || LIGHTHOUSE_DEFAULT_GATEWAY
+    )
+    const path = filename ? `${cid}/${encodeURIComponent(filename)}` : cid
+    return `${base}${path}`
+  }
+
+  // Parse a Lighthouse response body. Upload responses are newline-delimited
+  // JSON; older API responses wrap a single JSON object in `data`. Accept both.
+  _lighthouseResponseCid (body) {
+    if (!body) return undefined
+    if (typeof body === 'object') {
+      const data = body.data && typeof body.data === 'object' ? body.data : body
+      return data.Hash || data.cid || undefined
+    }
+    return this._parseAddedCid(body)
+  }
+
+  // Parse the newline-delimited /api/v0/add response.
+  _parseAddedCid (text) {
+    return parseAddedCid(text)
+  }
+
+  // Small promise-based delay, used only for the one-shot Lighthouse retry.
+  async _sleep (ms) {
+    await new Promise(resolve => setTimeout(resolve, ms))
+  }
+
+  // Concise error message for logs: no stack spam.
+  _errMessage (err) {
+    return err && err.message ? err.message : String(err)
   }
 
   // Record a failed download attempt: bump downloadTries, set lastDownloadAttempt
@@ -651,6 +950,9 @@ class IpfsUseCases {
         pinData.validClaim = true
         pinData.fileSize = parseInt(fileSize)
         await pinData.save()
+
+        // Optional mirror to Lighthouse. Best-effort: never fails the local pin.
+        await this._mirrorToLighthouse(cid, fileSize, pinData)
 
         // DHT announce is an optimization. A failure here must not undo the record.
         await this._provideCid(cid, cidClass)

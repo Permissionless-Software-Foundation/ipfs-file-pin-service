@@ -32,6 +32,13 @@ const Pin = new mongoose.Schema({
   lastDownloadAttempt: { type: Number, default: null }, // ms epoch of last download attempt
   nextRetryAt: { type: Number, default: 0 }, // ms epoch; 0 = immediately eligible
   fileSize: { type: Number, default: null }, // Size in bytes
+  // Optional Lighthouse mirror result. null = not attempted (feature disabled
+  // or legacy record), 'uploaded' = the bytes were uploaded to Lighthouse and
+  // verified through its gateway, 'error' = the mirror failed. Legacy 'pinned'
+  // values from the earlier PIN-CID attempt are treated as terminal. A mirror
+  // failure never affects the local pin.
+  lighthouseStatus: { type: String, default: null },
+  lighthouseCid: { type: String, default: null }, // CID confirmed on Lighthouse
   claimTxids: { type: Array, default: [] },
   // Legacy name: now accumulates superseded BCH payment txids.
   pobTxids: { type: Array, default: [] }

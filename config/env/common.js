@@ -214,6 +214,36 @@ export default {
   // domainName: 'https://pin.fullstack.cash'
   domainName: process.env.DOMAIN_NAME ? process.env.DOMAIN_NAME : 'http://localhost:5031',
 
+  // Optional: Lighthouse (https://lighthouse.storage) API key used to mirror
+  // every successfully pinned file to a third-party IPFS/Filecoin pinning
+  // service. This is the reliability path to public IPFS gateways for nodes
+  // behind a NAT. Unset or blank disables mirroring completely: no HTTP call
+  // is made and behaviour is unchanged.
+  lighthouseApiKey: process.env.LIGHTHOUSE_API_KEY
+    ? process.env.LIGHTHOUSE_API_KEY
+    : '',
+
+  // Optional: upload endpoint for the Lighthouse mirror. The pin service
+  // posts bytes to ${uploadUrl}/api/v0/add with kubo-compatible wrapping
+  // options. Trailing slashes are trimmed by the use case.
+  lighthouseUploadUrl: process.env.LIGHTHOUSE_UPLOAD_URL
+    ? process.env.LIGHTHOUSE_UPLOAD_URL
+    : 'https://upload.lighthouse.storage',
+
+  // Optional: Lighthouse gateway used to verify a mirrored copy before it is
+  // reported as uploaded. The base includes the gateway path.
+  lighthouseGateway: process.env.LIGHTHOUSE_GATEWAY
+    ? process.env.LIGHTHOUSE_GATEWAY
+    : 'https://gateway.lighthouse.storage/ipfs/',
+
+  // Gateway verification: number of HEAD attempts and the delay between them.
+  lighthouseVerifyAttempts: process.env.LIGHTHOUSE_VERIFY_ATTEMPTS
+    ? parseInt(process.env.LIGHTHOUSE_VERIFY_ATTEMPTS)
+    : 3,
+  lighthouseVerifyDelayMs: process.env.LIGHTHOUSE_VERIFY_DELAY_MS
+    ? parseInt(process.env.LIGHTHOUSE_VERIFY_DELAY_MS)
+    : 2000,
+
   // Periodic pin retry tunables (Timer Controller + download queue)
   pinRetryBatchSize: process.env.PIN_RETRY_BATCH_SIZE
     ? parseInt(process.env.PIN_RETRY_BATCH_SIZE)

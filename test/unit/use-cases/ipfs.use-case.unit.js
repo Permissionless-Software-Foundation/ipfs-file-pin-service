@@ -22,6 +22,7 @@ describe('#ipfs-use-case', () => {
   let origPayoutAddress
   let origSatsPerMb
   let origMaxPinSize
+  let origLighthouseApiKey
 
   before(async () => {
     // Delete all previous users in the database.
@@ -44,6 +45,11 @@ describe('#ipfs-use-case', () => {
     uut.config.payoutAddress = mockDataLib.PAYOUT_ADDRESS
     uut.config.satsPerMb = 2000
     uut.config.acceptBchPayment = true
+
+    // The Lighthouse mirror is opt-in. Disable it by default so no test can
+    // reach the network; individual tests set a fake key when needed.
+    origLighthouseApiKey = config.lighthouseApiKey
+    config.lighthouseApiKey = ''
   })
 
   afterEach(() => {
@@ -52,6 +58,7 @@ describe('#ipfs-use-case', () => {
     config.payoutAddress = origPayoutAddress
     config.satsPerMb = origSatsPerMb
     config.maxPinSize = origMaxPinSize
+    config.lighthouseApiKey = origLighthouseApiKey
   })
 
   describe('#constructor', () => {
@@ -421,6 +428,37 @@ describe('#ipfs-use-case', () => {
       const result = await uut.pinCid(inObj)
 
       assert.equal(result, true)
+    })
+
+    it('should keep the local pin when the Lighthouse mirror fails', async () => {
+      const cid = 'bafybeidmxb6au63p6t7wxglks3t6rxgt6t26f3gx26ezamenznkjdnwqta'
+
+      config.lighthouseApiKey = 'fake-lighthouse-key'
+
+      uut.config.maxPinSize = 100
+      sandbox.stub(uut, '_getCidWithTimeout').resolves(1000)
+      sandbox.stub(uut, 'validateSizeAndPayment').resolves(true)
+      // The upload fails immediately: no PIN-CID attempt, no gateway verify.
+      const fetchStub = sandbox.stub(uut, 'fetch').rejects(new Error('network down'))
+      sandbox.stub(uut, '_sleep').resolves()
+
+      let saveCount = 0
+      const pin = {
+        cid,
+        satsPaid: 3000,
+        filename: 'test.png',
+        claimTxDetails: {},
+        save: async () => { saveCount++ }
+      }
+
+      const result = await uut.pinCid(pin)
+
+      assert.equal(result, true)
+      assert.isTrue(pin.dataPinned)
+      assert.equal(pin.lighthouseStatus, 'error')
+      // Once for the pin record, once for the mirror status.
+      assert.equal(saveCount, 2)
+      assert.equal(fetchStub.callCount, 1)
     })
 
     it('should return false and record failure when download queue throws', async () => {
@@ -891,6 +929,24 @@ describe('#ipfs-use-case', () => {
       assert.equal(result, true)
       assert.equal(mockPinModel.dataPinned, true)
       assert.isFalse(uut.pinIsBeingTracked(mockPinModel.cid))
+    })
+
+    it('should mirror the pin to Lighthouse from the timer path', async () => {
+      sandbox.stub(uut, '_getCidWithTimeout').resolves(1000)
+      sandbox.stub(uut, 'validateSizeAndPayment').resolves(true)
+      sandbox.stub(uut.adapters.ipfs.ipfs.pins, 'add').callsFake(async function * () {})
+      // Mirroring itself is covered by the lighthouse-mirror tests.
+      const mirrorSpy = sandbox.stub(uut, '_mirrorToLighthouse').resolves()
+
+      const mockPinModel = Object.assign({}, PinDataModelMock.pinModelMock)
+      mockPinModel.dataPinned = false
+      mockPinModel.save = async () => { }
+
+      const result = await uut._tryToGetCid({ pinData: mockPinModel })
+
+      assert.equal(result, true)
+      assert.equal(mirrorSpy.callCount, 1)
+      assert.equal(mirrorSpy.firstCall.args[0], mockPinModel.cid)
     })
     it('should handle ipfs add "already pinned" error', async () => {
       // Stub functions

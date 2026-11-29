@@ -131,6 +131,39 @@ You can also connect to peers at runtime via `POST /ipfs/connect`.
 | `SATS_PER_MB`    | Pin price in satoshis per MB. No USD oracle; operator keeps current. ~$0.01/MB at $200 BCH = 5000 | *empty* (required for production) |
 | `REQ_TOKEN_QTY`  | Default PSF tokens required per MB (overridden by Minting Council lookup) | `0.03570889` |
 | `DOMAIN_NAME`    | Base URL for file download links                   | `http://localhost:5031`  |
+| `LIGHTHOUSE_API_KEY` | Optional [Lighthouse](https://lighthouse.storage) API key. When set, every successfully pinned file is also uploaded to Lighthouse so it is retrievable through public IPFS gateways. Unset or blank disables mirroring entirely. | *empty* (disabled) |
+| `LIGHTHOUSE_UPLOAD_URL` | Upload endpoint for the mirror; bytes are posted to `${LIGHTHOUSE_UPLOAD_URL}/api/v0/add`. | `https://upload.lighthouse.storage` |
+| `LIGHTHOUSE_GATEWAY` | Gateway base (including path) used to verify the mirrored copy before reporting success. | `https://gateway.lighthouse.storage/ipfs/` |
+| `LIGHTHOUSE_VERIFY_ATTEMPTS` | Number of `HEAD` attempts made against the gateway. | `3` |
+| `LIGHTHOUSE_VERIFY_DELAY_MS` | Delay in milliseconds between gateway verification attempts. | `2000` |
+
+#### Optional Lighthouse mirror (`LIGHTHOUSE_API_KEY`)
+
+This service is usually a node behind a NAT, not a public IPFS gateway, so a file
+pinned only here may not be retrievable from public gateways. Setting
+`LIGHTHOUSE_API_KEY` (free tier available) makes the pin service push a second
+copy to Lighthouse after every successful local pin.
+
+The mirror uploads the bytes from the local Helia blockstore:
+
+1. `POST https://upload.lighthouse.storage/api/v0/add` with
+   `wrap-with-directory=true&cid-version=1&raw-leaves=true&pin=true`
+   (multipart `file` field, `Authorization: Bearer <key>`). The kubo-compatible
+   wrapping options make Lighthouse reproduce the CID this node issued.
+2. If Lighthouse reports a different CID, the mirror fails: it never claims a
+   copy that does not match the pin claim.
+3. The mirrored copy is verified with `HEAD <gateway>/<cid>/<filename>` before
+   success is recorded. The gateway defaults to
+   `https://gateway.lighthouse.storage/ipfs/` and is checked 3 times, 2 seconds
+   apart.
+
+Pin-by-CID is deliberately not used: Lighthouse would have to fetch the CID
+from the IPFS network, and a NAT'd node's provide may not have propagated.
+
+Transient upload failures (HTTP 429 or 5xx) are retried once after 2 seconds. A
+failed mirror is logged as a warning and recorded in the `lighthouseStatus`
+field of the pin record (`uploaded` or `error`); it never fails or rolls back
+the local pin. With no key configured, no HTTP request is made.
 
 ### Email (optional)
 
