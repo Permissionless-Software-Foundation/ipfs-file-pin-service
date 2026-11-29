@@ -214,6 +214,15 @@ export default {
   // domainName: 'https://pin.fullstack.cash'
   domainName: process.env.DOMAIN_NAME ? process.env.DOMAIN_NAME : 'http://localhost:5031',
 
+  // Optional: Lighthouse (https://lighthouse.storage) API key used to mirror
+  // every successfully pinned file to a third-party IPFS/Filecoin pinning
+  // service. This is the reliability path to public IPFS gateways for nodes
+  // behind a NAT. Unset or blank disables mirroring completely: no HTTP call
+  // is made and behaviour is unchanged.
+  lighthouseApiKey: process.env.LIGHTHOUSE_API_KEY
+    ? process.env.LIGHTHOUSE_API_KEY
+    : '',
+
   // Periodic pin retry tunables (Timer Controller + download queue)
   pinRetryBatchSize: process.env.PIN_RETRY_BATCH_SIZE
     ? parseInt(process.env.PIN_RETRY_BATCH_SIZE)

@@ -131,6 +131,25 @@ You can also connect to peers at runtime via `POST /ipfs/connect`.
 | `SATS_PER_MB`    | Pin price in satoshis per MB. No USD oracle; operator keeps current. ~$0.01/MB at $200 BCH = 5000 | *empty* (required for production) |
 | `REQ_TOKEN_QTY`  | Default PSF tokens required per MB (overridden by Minting Council lookup) | `0.03570889` |
 | `DOMAIN_NAME`    | Base URL for file download links                   | `http://localhost:5031`  |
+| `LIGHTHOUSE_API_KEY` | Optional [Lighthouse](https://lighthouse.storage) API key. When set, every successfully pinned file is also mirrored to Lighthouse so it is retrievable through public IPFS gateways. Unset or blank disables mirroring entirely. | *empty* (disabled) |
+
+#### Optional Lighthouse mirror (`LIGHTHOUSE_API_KEY`)
+
+This service is usually a node behind a NAT, not a public IPFS gateway, so a file
+pinned only here may not be retrievable from public gateways. Setting
+`LIGHTHOUSE_API_KEY` (free tier available) makes the pin service push a second
+copy to Lighthouse after every successful local pin:
+
+1. `POST https://api.lighthouse.storage/api/lighthouse/pin` asks Lighthouse to pin
+   the CID; their node fetches the blocks from IPFS.
+2. If that fails, the bytes are read from the local Helia blockstore and uploaded
+   with `POST https://upload.lighthouse.storage/api/v0/add` (multipart `file`
+   field), which guarantees availability.
+
+Transient failures (HTTP 429 or 5xx) are retried once after 2 seconds. A failed
+mirror is logged as a warning and recorded in the `lighthouseStatus` field of the
+pin record (`pinned`, `uploaded` or `error`); it never fails or rolls back the
+local pin. With no key configured, no HTTP request is made.
 
 ### Email (optional)
 
