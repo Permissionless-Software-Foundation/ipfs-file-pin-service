@@ -29,15 +29,17 @@ import config from '../../config/index.js'
 import LocalPinsEntity from '../entities/local-pins.js'
 import { sumSatsToPayout, validatePayment, normalizeAddress } from './bch-payment.js'
 
-// Lighthouse mirror defaults. The query string reproduces the exact CIDv1 /
-// raw-leaves wrapping-directory import used by our local Helia node, so
-// Lighthouse reports the same CID we issued.
+// Lighthouse mirror defaults. Every pinned file is a plain (unwrapped) single
+// file, so the query string asks for a plain CIDv1 / raw-leaves import with no
+// wrapping directory. That is the mode Lighthouse reports the same CID we
+// issued: adding `wrap-with-directory=true` would make Lighthouse return a
+// directory CID (bafybei...) that can never equal our stored file CID
+// (bafkrei...), so the CID guard below would always fail.
 const LIGHTHOUSE_DEFAULT_UPLOAD_URL = 'https://upload.lighthouse.storage'
 const LIGHTHOUSE_DEFAULT_GATEWAY = 'https://gateway.lighthouse.storage/ipfs/'
 const LIGHTHOUSE_DEFAULT_VERIFY_ATTEMPTS = 3
 const LIGHTHOUSE_DEFAULT_VERIFY_DELAY_MS = 2000
-const LIGHTHOUSE_ADD_QUERY =
-  'wrap-with-directory=true&cid-version=1&raw-leaves=true&pin=true'
+const LIGHTHOUSE_ADD_QUERY = 'cid-version=1&raw-leaves=true&pin=true'
 
 function trimTrailingSlash (url) {
   return String(url).replace(/\/+$/, '')
@@ -70,8 +72,9 @@ function isWrappingDirectory (entry) {
 }
 
 // IPFS's /api/v0/add returns newline-delimited JSON, one line per added item.
-// With wrap-with-directory the wrapping directory is the entry with no name.
-// Fall back to the last named entry for a single-file (unwrapped) response.
+// The mirror requests an unwrapped single-file add (one named entry), but the
+// parser stays defensive: if a response does carry a wrapping directory, that
+// is the entry with no name. Otherwise fall back to the last named entry.
 function parseAddedCid (text) {
   let fallback = null
   for (const line of String(text).split('\n')) {
@@ -635,9 +638,10 @@ class IpfsUseCases {
   // kubo-compatible /api/v0/add endpoint. PIN-CID is deliberately not used:
   // Lighthouse fetches the CID from the IPFS network, and this NAT'd node's
   // provide may not have propagated, so the fetch is unreliable. Uploading the
-  // bytes with the same wrapping-directory options reproduces the CID we
-  // issued. The returned CID is compared with ours, then the copy is verified
-  // through the Lighthouse gateway before success is recorded.
+  // bytes as a plain single file (CIDv1, raw leaves, no wrapping directory)
+  // reproduces the CID we issued. The returned CID is compared with ours, then
+  // the copy is verified through the Lighthouse gateway at the bare CID URL
+  // before success is recorded.
   //
   // This method never throws. A mirror failure is logged as a warning and
   // recorded on the pin model; it can not fail or roll back the local pin.
@@ -660,7 +664,7 @@ class IpfsUseCases {
         throw new Error(`Lighthouse reported CID ${reportedCid}, expected ${cid}`)
       }
 
-      await this._lighthouseVerify(cid, filename, fileSize)
+      await this._lighthouseVerify(cid, fileSize)
       result = { status: 'uploaded', lighthouseCid: cid }
       console.log(`Mirrored ${cid} to Lighthouse (${fileSize} bytes) and verified it via the gateway.`)
     } catch (err) {
@@ -687,7 +691,7 @@ class IpfsUseCases {
   //
   // Source: https://docs.lighthouse.storage/how-to/upload-data/file
   //   POST https://upload.lighthouse.storage/api/v0/add
-  //     ?wrap-with-directory=true&cid-version=1&raw-leaves=true&pin=true
+  //     ?cid-version=1&raw-leaves=true&pin=true
   //   Authorization: Bearer <API key>
   //   multipart/form-data with a single 'file' field
   //   response: newline-delimited JSON, one entry per added item
@@ -767,14 +771,14 @@ class IpfsUseCases {
 
   // Confirm the gateway serves the file we just uploaded, retrying briefly
   // while the CDN propagates the new CID. Throws once all attempts fail.
-  async _lighthouseVerify (cid, filename, sizeBytes) {
+  async _lighthouseVerify (cid, sizeBytes) {
     const attempts = Number.isFinite(this.config.lighthouseVerifyAttempts)
       ? this.config.lighthouseVerifyAttempts
       : LIGHTHOUSE_DEFAULT_VERIFY_ATTEMPTS
     const delayMs = Number.isFinite(this.config.lighthouseVerifyDelayMs)
       ? this.config.lighthouseVerifyDelayMs
       : LIGHTHOUSE_DEFAULT_VERIFY_DELAY_MS
-    const url = this._lighthouseGatewayUrl(cid, filename)
+    const url = this._lighthouseGatewayUrl(cid)
     let reason = 'no response'
 
     for (let attempt = 1; attempt <= attempts; attempt++) {
@@ -814,12 +818,14 @@ class IpfsUseCases {
 
   // Build the gateway URL for a CID. The configured base already includes the
   // gateway path (default: https://gateway.lighthouse.storage/ipfs/).
-  _lighthouseGatewayUrl (cid, filename) {
+  // Our pins are plain single files, and Lighthouse serves an unwrapped upload
+  // at the bare `{base}{cid}` path only: appending `/<filename>` returns 404
+  // for single-file CIDs, so the filename is deliberately not part of the URL.
+  _lighthouseGatewayUrl (cid) {
     const base = ensureTrailingSlash(
       this.config.lighthouseGateway || LIGHTHOUSE_DEFAULT_GATEWAY
     )
-    const path = filename ? `${cid}/${encodeURIComponent(filename)}` : cid
-    return `${base}${path}`
+    return `${base}${cid}`
   }
 
   // Parse a Lighthouse response body. Upload responses are newline-delimited

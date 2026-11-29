@@ -224,8 +224,9 @@ export default {
     : '',
 
   // Optional: upload endpoint for the Lighthouse mirror. The pin service
-  // posts bytes to ${uploadUrl}/api/v0/add with kubo-compatible wrapping
-  // options. Trailing slashes are trimmed by the use case.
+  // posts bytes to ${uploadUrl}/api/v0/add as a plain single file (CIDv1,
+  // raw leaves, no wrapping directory). Trailing slashes are trimmed by the
+  // use case.
   lighthouseUploadUrl: process.env.LIGHTHOUSE_UPLOAD_URL
     ? process.env.LIGHTHOUSE_UPLOAD_URL
     : 'https://upload.lighthouse.storage',
