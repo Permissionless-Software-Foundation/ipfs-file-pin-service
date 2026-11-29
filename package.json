@@ -90,9 +90,8 @@
   },
   "overrides": {
     "sequelize": "6.37.5",
-    "@multiformats/multiaddr-to-uri": {
-      "@multiformats/multiaddr": "12.5.1"
-    },
+    "@libp2p/utils": "6.7.1",
+    "@multiformats/multiaddr": "12.5.1",
     "shell-quote": "1.12.0"
   }
 }
