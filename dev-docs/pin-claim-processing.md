@@ -62,7 +62,7 @@ requiredSats({ fileSizeBytes, satsPerMb }) =
 
 ### 1. **Initial Setup & Input Validation**
 - The function receives a pin claim object containing:
-  - `proofOfBurnTxid` - **payment txid** (field name retained for wire compatibility)
+  - `proofOfBurnTxid` - **payment txid** (field name retained for wire compatibility; the value is not a proof of burn, PS010 §5.2/§7.5)
   - `cid` - IPFS Content Identifier of the file to be pinned
   - `claimTxid` - Transaction ID of the pin claim transaction
   - `filename` - Name of the file
@@ -72,10 +72,18 @@ requiredSats({ fileSizeBytes, satsPerMb }) =
   distinct `details` string (F7).
 
 ### 2. **BCH Payment Verification** (`src/use-cases/bch-payment.js`)
+- **Shape checks first**: `proofOfBurnTxid` and `claimTxid` must each be
+  64-character hex txids, and a claim may not name itself as its own payment.
+  These checks run before the 3-second propagation sleep, so a malformed
+  request is rejected immediately.
 - **Wait Period**: 3-second delay to ensure the transactions have propagated
 - **Fetch payment TX**: `wallet.getTxData([proofOfBurnTxid])`. If it cannot be
   fetched, the claim is rejected with an F4 reason.
 - **Fetch claim TX**: `wallet.getTxData([claimTxid])`.
+- **Claim binding** (PS010 §5.1/§5.2): field 2 of the claim's OP_RETURN must
+  decode to the presented payment txid. An unparseable OP_RETURN or a mismatch
+  is a soft rejection with a `P2:` reason; the payment TX cannot be spliced
+  into another claim.
 - **Address normalization**: the payout address and every payment output are
   decoded to their CashAddr *locking payload* (`P2PKH:<hash>` / `P2SH:<hash>`).
   Payloads are compared, not display strings, so prefixed/prefix-less forms of
@@ -97,7 +105,9 @@ requiredSats({ fileSizeBytes, satsPerMb }) =
 - **Renewal Handling**: `handleRenewal()` runs when a CID already exists:
   - Renewal is a new claim with a new payment reference. Bookkeeping stays
     TXID-keyed: superseded claim/payment txids are pushed onto `claimTxids` /
-    `pobTxids`, and a payment txid is *not* marked as globally consumed.
+    `pobTxids` (both field names retained), and a payment txid is *not* marked
+    as globally consumed. Adoption of a fresh payment on a not-yet-valid claim
+    archives the prior payment txid in `pobTxids` the same way.
   - The new `satsPaid` / `payoutAddress` are recorded with the renewal.
 - **Duplicate Check**: looks up an existing database record by CID
 - **State Handling**:
@@ -105,8 +115,9 @@ requiredSats({ fileSizeBytes, satsPerMb }) =
   - If CID exists with `validClaim` and `dataPinned` → returns success without reprocessing
   - If CID doesn't exist → creates a new database record (`validClaim: null`, `dataPinned: false`)
   - If CID exists but has not validated yet, the freshly submitted payment
-    (`satsPaid`, `paymentKind`, `payoutAddress`, `proofOfBurnTxid`) is adopted so
-    the retry path validates the new payment
+    (`satsPaid`, `paymentKind`, `payoutAddress`, `proofOfBurnTxid` - the payment
+    txid, field name retained) is adopted so the retry path validates the new
+    payment
 
 ### 4. **Asynchronous Processing Initiation**
 - **Non-blocking Call**: initiates `pinCid()` without awaiting (fire-and-forget)
@@ -170,7 +181,8 @@ Every new record carries:
 - `paymentKind`: `'bch-payment'`
 - `satsPaid`: integer satoshis paid to the payout address
 - `payoutAddress`: the payout address the payment was validated against
-- `proofOfBurnTxid`: the payment txid (field name retained, PS010 §7.5)
+- `proofOfBurnTxid`: the payment txid (field name retained, PS010 §5.2/§7.5);
+  it is not a proof of burn
 - `pobTxDetails`: the payment TX data (field name retained)
 
 `tokensBurned` is not written for new records; the field is retained on the

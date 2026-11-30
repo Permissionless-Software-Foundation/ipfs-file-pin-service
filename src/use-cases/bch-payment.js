@@ -2,8 +2,9 @@
   BCH payment validation for PS010 v2.0.0 (Phase 1, single payout address).
 
   The pin-service is single-mode: a claim is valid only if the transaction named
-  in the webhook's `proofOfBurnTxid` field is a real BCH transaction that pays
-  the operator-configured payout address at least requiredSats() for the file
+  in the webhook's `proofOfBurnTxid` field (the payment txid, field name
+  retained; PS010 §5.2) is a real BCH transaction that pays the
+  operator-configured payout address at least requiredSats() for the file
   size (within the 98% tolerance). There is no token path, no legacy
   proof-of-burn path and no mode flag (PS010 §7, §8.2).
 

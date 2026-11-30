@@ -219,7 +219,8 @@ class IpfsRESTControllerLib {
    * curl -H "Content-Type: application/json" -X POST -d '{ "proofOfBurnTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c", "cid": "bafybeied3zdwdiro7fqytyha2yfband4lwcrtozmf6shynylt3kexh26dq", "claimTxid": "c71e2f2cdf8658d90c61ac6183b8ffeeb359779807b317386044705d8352f0f2", "filename": "mutable-67ccefcca67097473e78ca10.json", "address": "bitcoincash:qqs2wrahl6azn9qdyrmp9ygeejqvzr8ruv7e9m30fr" }' http://localhost:5031/ipfs/pin-claim
    *
    * @apiParam {String} proofOfBurnTxid Payment Transaction ID (the BCH payment
-   * to the payout address, per PS010 v2.0.0). The field name is unchanged.
+   * to the payout address, per PS010 v2.0.0). This is the payment txid; the
+   * field name is retained for wire stability (PS010 §5.2).
    * @apiParam {String} cid CID of the file to be pinned.
    * @apiParam {String} claimTxid Claim Transaction ID.
    * @apiParam {String} filename Filename of the file to be pinned.
