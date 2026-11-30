@@ -133,7 +133,7 @@ You can also connect to peers at runtime via `POST /ipfs/connect`.
 | `DOMAIN_NAME`    | Base URL for file download links                   | `http://localhost:5031`  |
 | `LIGHTHOUSE_API_KEY` | Optional [Lighthouse](https://lighthouse.storage) API key. When set, every successfully pinned file is also uploaded to Lighthouse so it is retrievable through public IPFS gateways. Unset or blank disables mirroring entirely. | *empty* (disabled) |
 | `LIGHTHOUSE_UPLOAD_URL` | Upload endpoint for the mirror; bytes are posted to `${LIGHTHOUSE_UPLOAD_URL}/api/v0/add`. | `https://upload.lighthouse.storage` |
-| `LIGHTHOUSE_GATEWAY` | Gateway base (including path) used to verify the mirrored copy before reporting success. | `https://gateway.lighthouse.storage/ipfs/` |
+| `LIGHTHOUSE_GATEWAY` | Gateway base (including path) used to verify the mirrored copy before reporting success. The copy is checked at the bare `{base}{cid}` URL. | `https://gateway.lighthouse.storage/ipfs/` |
 | `LIGHTHOUSE_VERIFY_ATTEMPTS` | Number of `HEAD` attempts made against the gateway. | `3` |
 | `LIGHTHOUSE_VERIFY_DELAY_MS` | Delay in milliseconds between gateway verification attempts. | `2000` |
 
@@ -147,12 +147,16 @@ copy to Lighthouse after every successful local pin.
 The mirror uploads the bytes from the local Helia blockstore:
 
 1. `POST https://upload.lighthouse.storage/api/v0/add` with
-   `wrap-with-directory=true&cid-version=1&raw-leaves=true&pin=true`
-   (multipart `file` field, `Authorization: Bearer <key>`). The kubo-compatible
-   wrapping options make Lighthouse reproduce the CID this node issued.
+   `cid-version=1&raw-leaves=true&pin=true`
+   (multipart `file` field, `Authorization: Bearer <key>`). This is an
+   **unwrapped single-file** import, so Lighthouse reports the same plain file
+   CID this node issued. `wrap-with-directory=true` is deliberately not sent:
+   it would make Lighthouse return a directory CID (`bafybei...`) that can
+   never match our stored file CID (`bafkrei...`).
 2. If Lighthouse reports a different CID, the mirror fails: it never claims a
    copy that does not match the pin claim.
-3. The mirrored copy is verified with `HEAD <gateway>/<cid>/<filename>` before
+3. The mirrored copy is verified with `HEAD <gateway><cid>` (bare CID, no
+   filename suffix — a single-file upload 404s on `/<cid>/<filename>`) before
    success is recorded. The gateway defaults to
    `https://gateway.lighthouse.storage/ipfs/` and is checked 3 times, 2 seconds
    apart.
