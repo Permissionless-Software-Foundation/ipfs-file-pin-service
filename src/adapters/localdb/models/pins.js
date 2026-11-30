@@ -9,12 +9,13 @@ import mongoose from 'mongoose'
 // import config from '../../../../config/index.js'
 
 const Pin = new mongoose.Schema({
-  // PS010 v2.0.0: historical name, now holds the BCH payment txid (PS010 §7.5).
+  // PS010 v2.0.0: this key is frozen and holds the BCH payment txid (payment
+  // txid, field name retained; PS010 §5.2/§7.5). It is not a proof of burn.
   proofOfBurnTxid: { type: String },
   cid: { type: String },
   filename: { type: String },
   claimTxid: { type: String },
-  // Historical name, now holds the BCH payment TX data.
+  // Historical name (frozen key); holds the BCH payment TX data.
   pobTxDetails: { type: Object },
   claimTxDetails: { type: Object },
   // PS010 v2.0.0 payment fields.
@@ -40,7 +41,7 @@ const Pin = new mongoose.Schema({
   lighthouseStatus: { type: String, default: null },
   lighthouseCid: { type: String, default: null }, // CID confirmed on Lighthouse
   claimTxids: { type: Array, default: [] },
-  // Legacy name: now accumulates superseded BCH payment txids.
+  // Legacy name (frozen key): accumulates superseded BCH payment txids.
   pobTxids: { type: Array, default: [] }
 })
 

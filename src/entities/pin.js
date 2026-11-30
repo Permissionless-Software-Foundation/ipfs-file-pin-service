@@ -3,9 +3,9 @@
 
   PS010 v2.0.0 (BCH payment model). A pin claim records the BCH payment that
   paid for it:
-  - `proofOfBurnTxid` keeps its historical name and now holds the payment txid
-    (PS010 §5.2, §7.5).
-  - `pobTxDetails` keeps its historical name and now holds the payment TX data.
+  - `proofOfBurnTxid` is the payment txid (field name retained for wire and DB
+    stability, PS010 §5.2, §7.5); it does not name a proof of burn.
+  - `pobTxDetails` keeps its historical name and holds the payment TX data.
   - `paymentKind` is 'bch-payment' for every new record.
   - `satsPaid` is the satoshis paid to `payoutAddress` by that TX.
   No PSF-token fields are written for new records (PS010 §8.2).

@@ -213,13 +213,38 @@ class IpfsUseCases {
     return { address, satsPerMb }
   }
 
+  // Decode field 2 (the payment txid) from a claim's OP_RETURN, per PS010
+  // §5.1: script prefix `6a04 00510000`, then a 32-byte push holding the raw
+  // payment txid. This reuses the psf-slp-indexer mechanism: parse the script
+  // to ASM and read field 2 as the third token. Returns the txid in lowercase
+  // hex, or null when the claim cannot be decoded.
+  _decodeClaimPaymentTxid (claimTxDetails) {
+    const scriptHex = claimTxDetails?.vout?.[0]?.scriptPubKey?.hex
+    if (!scriptHex || typeof scriptHex !== 'string') return null
+    if (!/^6a0400510000/i.test(scriptHex)) return null
+
+    let asm
+    try {
+      asm = this.bchjs.Script.toASM(Buffer.from(scriptHex, 'hex')).split(' ')
+    } catch (err) {
+      console.error(`Could not decode claim OP_RETURN (${scriptHex}): `, err)
+      return null
+    }
+
+    // asm = [ 'OP_RETURN', '00510000', '<32-byte payment txid hex>', ... ]
+    const field2 = asm[2]
+    if (!field2 || !/^[0-9a-f]{64}$/i.test(field2)) return null
+
+    return field2.toLowerCase()
+  }
+
   // Process a new pin claim by adding it to the database.
   // This function is called by the REST API /ipfs/pin-claim controller.
   //
   // PS010 v2.0.0 (Phase 1): a claim is valid only if `proofOfBurnTxid` names a
-  // BCH transaction that paid the configured payout address. The webhook field
-  // name is unchanged (PS010 §5.2), but it now carries the payment txid. There
-  // is no token / proof-of-burn path (PS010 §8.2).
+  // BCH transaction that paid the configured payout address. The value is the
+  // payment txid (field name retained for wire stability, PS010 §5.2); it does
+  // not name a proof of burn. There is no token path (PS010 §8.2).
   async processPinClaim (inObj = {}) {
     try {
       console.log('processPinClaim() this.wallet.bchjs.restURL: ', this.wallet.bchjs.restURL)
@@ -228,7 +253,9 @@ class IpfsUseCases {
       const now = new Date()
 
       console.log(`processPinClaim() inObj at ${now.toLocaleString()}: `, inObj)
-      const { proofOfBurnTxid, cid, claimTxid, filename, address } = inObj
+      // `proofOfBurnTxid` is the historical wire key for the payment txid
+      // (PS010 §5.2). The key is frozen; only the local name is clearer.
+      const { proofOfBurnTxid: paymentTxid, cid, claimTxid, filename, address } = inObj
 
       // Fail closed if the BCH payment path is not configured. There is no
       // fallback address and no fallback rate (PS010 §7.3 F1/F7).
@@ -254,24 +281,37 @@ class IpfsUseCases {
         }
       }
 
+      // Cheap shape checks, before the propagation sleep: a malformed txid can
+      // never be fetched, so there is no reason to wait three seconds for it.
+      if (!paymentTxid || typeof paymentTxid !== 'string' || !/^[0-9a-f]{64}$/i.test(paymentTxid)) {
+        throw new Error(`proofOfBurnTxid (the payment txid) must be a 64-character hex TXID string. Received: ${paymentTxid}`)
+      }
+      if (!claimTxid || typeof claimTxid !== 'string' || !/^[0-9a-f]{64}$/i.test(claimTxid)) {
+        throw new Error(`claimTxid must be a 64-character hex TXID string. Received: ${claimTxid}`)
+      }
+      // A claim cannot name itself as its own payment.
+      if (paymentTxid.toLowerCase() === claimTxid.toLowerCase()) {
+        return {
+          success: false,
+          details: `P2: Payment TX and claim TX are the same transaction (${paymentTxid}). Rejecting pin claim.`
+        }
+      }
+
       // Wait a few seconds to ensure the TXs have syndicated and been processed
       // by the infrastructure.
       console.log('Waiting 3 seconds to let TXs get processed...')
       await this.wallet.bchjs.Util.sleep(3000)
 
-      console.log(`Processing payment TX: ${proofOfBurnTxid}`)
-      if (!proofOfBurnTxid || typeof proofOfBurnTxid !== 'string') {
-        throw new Error(`proofOfBurnTxid must be a TXID string. Received: ${proofOfBurnTxid}`)
-      }
+      console.log(`Processing payment TX: ${paymentTxid}`)
 
       // Get TX details for the BCH payment TX. F4: a payment TX that cannot be
       // fetched is rejected, with a distinct reason.
       let paymentTxDetails
       try {
-        const paymentTxs = await this.wallet.getTxData([proofOfBurnTxid])
+        const paymentTxs = await this.wallet.getTxData([paymentTxid])
         paymentTxDetails = Array.isArray(paymentTxs) ? paymentTxs[0] : paymentTxs
       } catch (err) {
-        console.error(`F4: could not fetch payment TX ${proofOfBurnTxid}: `, err)
+        console.error(`F4: could not fetch payment TX ${paymentTxid}: `, err)
         paymentTxDetails = null
       }
       console.log('processPinClaim() paymentTxDetails: ', paymentTxDetails)
@@ -280,7 +320,7 @@ class IpfsUseCases {
         // No usable TX data: treat it as unfetchable (F4) rather than guessing.
         return {
           success: false,
-          details: `F4: Payment TX ${proofOfBurnTxid} could not be fetched from the blockchain.`
+          details: `F4: Payment TX ${paymentTxid} could not be fetched from the blockchain.`
         }
       }
 
@@ -288,8 +328,26 @@ class IpfsUseCases {
       console.log('processPinClaim() claimTxid: ', claimTxid)
       let claimTxDetails = await this.wallet.getTxData([claimTxid])
       console.log('processPinClaim() claimTxDetails: ', claimTxDetails)
-      claimTxDetails = claimTxDetails[0]
+      claimTxDetails = Array.isArray(claimTxDetails) ? claimTxDetails[0] : claimTxDetails
       // console.log('claimTxDetails: ', claimTxDetails)
+
+      // PS010 §5.1/§5.2: field 2 of the claim OP_RETURN names the payment TX.
+      // Bind the presented payment txid to the claim, so a valid payment TX
+      // cannot be spliced into somebody else's claim. Unparseable or
+      // mismatched claims are soft rejections, never thrown errors.
+      const claimPaymentTxid = this._decodeClaimPaymentTxid(claimTxDetails)
+      if (!claimPaymentTxid) {
+        return {
+          success: false,
+          details: `P2: Claim TX ${claimTxid} does not carry a parseable PS010 §5.1 claim OP_RETURN with a 32-byte field 2. Rejecting pin claim.`
+        }
+      }
+      if (claimPaymentTxid !== paymentTxid.toLowerCase()) {
+        return {
+          success: false,
+          details: `P2: Claim TX ${claimTxid} field 2 names payment TX ${claimPaymentTxid}, not the presented payment TX ${paymentTxid}. Rejecting pin claim.`
+        }
+      }
 
       // Sum the satoshis paid to the payout address. Multiple outputs count;
       // change and other outputs never count (PS010 §7, step 2). Unconfirmed
@@ -311,17 +369,17 @@ class IpfsUseCases {
       if (payment.satsPaid <= 0) {
         return {
           success: false,
-          details: `F2/F6: Payment TX ${proofOfBurnTxid} has no output paying the configured payout address (${payment.normalizedPayout}).`
+          details: `F2/F6: Payment TX ${paymentTxid} has no output paying the configured payout address (${payment.normalizedPayout}).`
         }
       }
 
       const dbModelInput = this.pinEntity.validate({
-        proofOfBurnTxid,
+        // Frozen DB/wire keys: `proofOfBurnTxid` holds the payment txid and
+        // `pobTxDetails` holds the payment TX data (PS010 §5.2/§7.5).
+        proofOfBurnTxid: paymentTxid,
         cid,
         filename,
         claimTxid,
-        // `pobTxDetails` keeps its historical field name; it now holds the BCH
-        // payment TX, so that old records and tooling stay readable.
         pobTxDetails: paymentTxDetails,
         claimTxDetails,
         paymentKind: 'bch-payment',
@@ -367,7 +425,14 @@ class IpfsUseCases {
 
         // The previous claim for this CID did not validate. Adopt the payment
         // just submitted, so the retry path validates the fresh payment.
-        dbModel.proofOfBurnTxid = proofOfBurnTxid
+        // Archive the superseded payment txid first, matching handleRenewal().
+        // `pobTxids` keeps its historical name (PS010 §5.2).
+        const priorPaymentTxid = dbModel.proofOfBurnTxid
+        if (priorPaymentTxid && priorPaymentTxid !== paymentTxid) {
+          if (!Array.isArray(dbModel.pobTxids)) dbModel.pobTxids = []
+          if (!dbModel.pobTxids.includes(priorPaymentTxid)) dbModel.pobTxids.push(priorPaymentTxid)
+        }
+        dbModel.proofOfBurnTxid = paymentTxid
         dbModel.paymentKind = 'bch-payment'
         dbModel.satsPaid = payment.satsPaid
         dbModel.payoutAddress = payoutAddress
@@ -396,11 +461,12 @@ class IpfsUseCases {
   // If renewal is needed, then update the database model with the new txids, tx details, and address.
   //
   // Renewal is a new claim with a new payment reference (PS010 §8.4). The
-  // bookkeeping stays TXID-keyed: a payment txid is not marked as globally
+  // bookkeeping stays TXID-keyed (the `proofOfBurnTxid` / `pobTxids` names are
+  // retained but hold payment txids): a payment txid is not marked as globally
   // consumed (PS010 decision 9c).
   async handleRenewal (pinData = {}, claimTxDetails, paymentTxDetails) {
-    // Legacy name for the third argument: it used to be the proof-of-burn TX
-    // and now holds the BCH payment TX.
+    // Legacy names: the third argument keeps its historical name but holds the
+    // BCH payment TX (`pobTxDetails` is the frozen DB key).
     const pobTxDetails = paymentTxDetails
     try {
       const { cid, address } = pinData
@@ -418,14 +484,15 @@ class IpfsUseCases {
       }
 
       console.log('handleRenewal() pinData: ', pinData)
+      // Frozen wire/DB key `proofOfBurnTxid` holds the payment txid (PS010 §5.2).
       const incomingClaimTxid = pinData.claimTxid
-      const incomingProofOfBurnTxid = pinData.proofOfBurnTxid
+      const incomingPaymentTxid = pinData.proofOfBurnTxid
       // Get existing txids from database model.
       const existingClaimTxid = dbModel.claimTxid
-      const existingProofOfBurnTxid = dbModel.proofOfBurnTxid
+      const existingPaymentTxid = dbModel.proofOfBurnTxid
       // If the txids are the same, then no renewal needed.
-      if (existingClaimTxid === incomingClaimTxid || existingProofOfBurnTxid === incomingProofOfBurnTxid) {
-        console.log('The claim and proof of burn txids are the same. No renewal needed.')
+      if (existingClaimTxid === incomingClaimTxid || existingPaymentTxid === incomingPaymentTxid) {
+        console.log('The claim and payment txids are the same. No renewal needed.')
         return false
       }
 
@@ -434,18 +501,18 @@ class IpfsUseCases {
         return false
       }
 
-      if (dbModel.pobTxids && dbModel.pobTxids.includes(incomingProofOfBurnTxid)) {
-        console.log('The proof of burn txid is already handled. No renewal needed.')
+      if (dbModel.pobTxids && dbModel.pobTxids.includes(incomingPaymentTxid)) {
+        console.log('The payment txid is already handled. No renewal needed.')
         return false
       }
 
       // Update the txids array.
       dbModel.claimTxids.push(existingClaimTxid)
-      dbModel.pobTxids.push(existingProofOfBurnTxid)
+      dbModel.pobTxids.push(existingPaymentTxid)
 
       // Update the txids.
       dbModel.claimTxid = incomingClaimTxid
-      dbModel.proofOfBurnTxid = incomingProofOfBurnTxid
+      dbModel.proofOfBurnTxid = incomingPaymentTxid
 
       // Update the tx details.
       dbModel.claimTxDetails = claimTxDetails

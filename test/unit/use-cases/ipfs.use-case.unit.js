@@ -10,7 +10,7 @@ import cloneDeep from 'lodash.clonedeep'
 // Local libraries
 import IpfsUseCases from '../../../src/use-cases/ipfs.js'
 import adapters from '../mocks/adapters/index.js'
-import mockDataLib from '../mocks/use-cases/ipfs-mock.js'
+import mockDataLib, { makeClaimTxDetails } from '../mocks/use-cases/ipfs-mock.js'
 import config from '../../../config/index.js'
 import PinDataModelMock from '../mocks/pin-model-mock.js'
 
@@ -95,11 +95,12 @@ describe('#ipfs-use-case', () => {
       address: 'fake-address'
     }
 
-    // Stub the two TX fetches: the BCH payment TX, then the claim TX.
-    function stubTxData (paymentTx = mockData.paymentValidTxDetails) {
+    // Stub the two TX fetches: the BCH payment TX, then the claim TX. By
+    // default the claim's OP_RETURN field 2 names the payment TX (P-2).
+    function stubTxData (paymentTx = mockData.paymentValidTxDetails, claimTx = makeClaimTxDetails({ paymentTxid: paymentTx.txid })) {
       sandbox.stub(uut.wallet, 'getTxData')
         .onCall(0).resolves([paymentTx])
-        .onCall(1).resolves([mockData.claimValidTxDetails01])
+        .onCall(1).resolves([claimTx])
       sandbox.stub(uut.wallet.bchjs.Util, 'sleep').resolves()
     }
 
@@ -153,12 +154,120 @@ describe('#ipfs-use-case', () => {
     })
 
     it('should reject the claim if the payment went to another address (F2/F6)', async () => {
-      stubTxData(mockData.paymentWrongAddressTxDetails)
+      const paymentTx = mockData.paymentWrongAddressTxDetails
+      stubTxData(paymentTx)
+
+      // The claim must name the presented payment TX (P-2), so that this test
+      // exercises the F2/F6 address check rather than the binding check.
+      const result = await uut.processPinClaim({ ...inObj, proofOfBurnTxid: paymentTx.txid })
+
+      assert.equal(result.success, false)
+      assert.include(result.details, 'F2/F6')
+    })
+
+    it('should reject a missing payment txid before sleeping (P-4)', async () => {
+      const sleep = sandbox.stub(uut.wallet.bchjs.Util, 'sleep').resolves()
+      const getTxData = sandbox.stub(uut.wallet, 'getTxData')
+
+      const { proofOfBurnTxid, ...rest } = inObj
+
+      try {
+        await uut.processPinClaim(rest)
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'proofOfBurnTxid')
+        assert.include(err.message, '64-character hex')
+      }
+      assert.equal(sleep.callCount, 0)
+      assert.equal(getTxData.callCount, 0)
+    })
+
+    it('should reject a malformed payment txid before sleeping (P-4)', async () => {
+      const sleep = sandbox.stub(uut.wallet.bchjs.Util, 'sleep').resolves()
+
+      try {
+        await uut.processPinClaim({ ...inObj, proofOfBurnTxid: 'abcd' })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'proofOfBurnTxid')
+        assert.include(err.message, '64-character hex')
+      }
+      assert.equal(sleep.callCount, 0)
+    })
+
+    it('should reject a non-hex payment txid before sleeping (P-4)', async () => {
+      const sleep = sandbox.stub(uut.wallet.bchjs.Util, 'sleep').resolves()
+
+      try {
+        await uut.processPinClaim({ ...inObj, proofOfBurnTxid: 'z'.repeat(64) })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'proofOfBurnTxid')
+        assert.include(err.message, '64-character hex')
+      }
+      assert.equal(sleep.callCount, 0)
+    })
+
+    it('should reject a malformed claim txid before sleeping (P-4)', async () => {
+      const sleep = sandbox.stub(uut.wallet.bchjs.Util, 'sleep').resolves()
+
+      try {
+        await uut.processPinClaim({ ...inObj, claimTxid: 'not-a-txid' })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'claimTxid')
+        assert.include(err.message, '64-character hex')
+      }
+      assert.equal(sleep.callCount, 0)
+    })
+
+    it('should reject a claim that names itself as its own payment (P-2)', async () => {
+      const sleep = sandbox.stub(uut.wallet.bchjs.Util, 'sleep').resolves()
+
+      const result = await uut.processPinClaim({ ...inObj, claimTxid: inObj.proofOfBurnTxid })
+
+      assert.equal(result.success, false)
+      assert.include(result.details, 'P2')
+      assert.equal(sleep.callCount, 0)
+    })
+
+    it('should soft-reject a claim whose field 2 names a different payment TX (P-2)', async () => {
+      const otherPaymentTxid = 'aa'.repeat(32)
+      const claimTx = makeClaimTxDetails({ paymentTxid: otherPaymentTxid })
+      stubTxData(mockData.paymentValidTxDetails, claimTx)
 
       const result = await uut.processPinClaim(inObj)
 
       assert.equal(result.success, false)
-      assert.include(result.details, 'F2/F6')
+      assert.include(result.details, 'P2')
+      assert.include(result.details, 'field 2')
+      assert.include(result.details, otherPaymentTxid)
+    })
+
+    it('should soft-reject a claim with an unparseable OP_RETURN (P-2)', async () => {
+      const claimTx = makeClaimTxDetails()
+      claimTx.vout[0].scriptPubKey = {}
+      stubTxData(mockData.paymentValidTxDetails, claimTx)
+
+      const result = await uut.processPinClaim(inObj)
+
+      assert.equal(result.success, false)
+      assert.include(result.details, 'P2')
+      assert.include(result.details, 'parseable')
+    })
+
+    it('should soft-reject a claim without the PS010 §5.1 lokad (P-2)', async () => {
+      const claimTx = makeClaimTxDetails({ scriptHex: '6a04534c500001010453454e44' })
+      stubTxData(mockData.paymentValidTxDetails, claimTx)
+
+      const result = await uut.processPinClaim(inObj)
+
+      assert.equal(result.success, false)
+      assert.include(result.details, 'P2')
     })
 
     it('should catch, report, and throw errors', async () => {
@@ -246,6 +355,49 @@ describe('#ipfs-use-case', () => {
       assert.equal(dbModel.paymentKind, 'bch-payment')
       assert.equal(dbModel.payoutAddress, mockData.PAYOUT_ADDRESS)
       assert.isTrue(dbModel.save.calledOnce)
+    })
+
+    it('should archive the prior payment txid when adopting a new payment (P-6a)', async () => {
+      stubTxData()
+      sandbox.stub(uut, 'pinCid').resolves()
+      sandbox.stub(uut, 'handleRenewal').resolves(true)
+
+      const priorPaymentTxid = 'aa'.repeat(32)
+      const olderPaymentTxid = 'bb'.repeat(32)
+      const dbModel = {
+        validClaim: null,
+        dataPinned: false,
+        proofOfBurnTxid: priorPaymentTxid,
+        pobTxids: [olderPaymentTxid],
+        save: sandbox.stub().resolves(true)
+      }
+      sandbox.stub(uut.adapters.localdb.Pins, 'findOne').resolves(dbModel)
+
+      const result = await uut.processPinClaim(inObj)
+
+      assert.equal(result.success, true)
+      assert.equal(dbModel.proofOfBurnTxid, inObj.proofOfBurnTxid)
+      // The superseded txid is archived, newest first, and never duplicated.
+      assert.deepEqual(dbModel.pobTxids, [olderPaymentTxid, priorPaymentTxid])
+    })
+
+    it('should create pobTxids when adopting a payment with no ledger (P-6a)', async () => {
+      stubTxData()
+      sandbox.stub(uut, 'pinCid').resolves()
+      sandbox.stub(uut, 'handleRenewal').resolves(true)
+
+      const priorPaymentTxid = 'cc'.repeat(32)
+      const dbModel = {
+        validClaim: false,
+        dataPinned: false,
+        proofOfBurnTxid: priorPaymentTxid,
+        save: sandbox.stub().resolves(true)
+      }
+      sandbox.stub(uut.adapters.localdb.Pins, 'findOne').resolves(dbModel)
+
+      await uut.processPinClaim(inObj)
+
+      assert.deepEqual(dbModel.pobTxids, [priorPaymentTxid])
     })
   })
 

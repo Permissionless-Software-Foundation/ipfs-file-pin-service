@@ -258,8 +258,44 @@ describe('#FilePinRPC', () => {
       assert.equal(result.success, true)
       assert.equal(result.status, 200)
       assert.equal(result.message, 'pin claim success')
+      assert.equal(result.details, 'pin claim success')
       assert.equal(result.endpoint, 'pinClaim')
     })
+
+    it('should report a soft rejection as success:false with status 422 (P-1)', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            proofOfBurnTxid: 'proofOfBurnTxid',
+            cid: 'cid',
+            claimTxid: 'claimTxid',
+            filename: 'filename',
+            address: 'address'
+          }
+        }
+      }
+      const details = 'F2/F6: Payment TX has no output paying the configured payout address.'
+      sandbox.stub(uut.useCases.ipfs, 'processPinClaim').resolves({ success: false, details })
+
+      const result = await uut.pinClaim(rpcData)
+
+      assert.equal(result.success, false)
+      assert.equal(result.status, 422)
+      assert.equal(result.message, details)
+      assert.equal(result.details, details)
+      assert.equal(result.endpoint, 'pinClaim')
+    })
+
+    it('should report success:false and status 422 when success is explicitly false (P-1)', async () => {
+      const rpcData = { payload: { params: {} } }
+      sandbox.stub(uut.useCases.ipfs, 'processPinClaim').resolves({ success: false, details: 'F7: not configured' })
+
+      const result = await uut.pinClaim(rpcData)
+
+      assert.isFalse(result.success)
+      assert.equal(result.status, 422)
+    })
+
     it('should handle error', async () => {
       const rpcData = {
         payload: {

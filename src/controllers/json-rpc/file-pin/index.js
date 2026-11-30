@@ -174,6 +174,7 @@ class FilePinRPC {
  * {"jsonrpc":"2.0","id":"123","method":"file-pin","params":{ "endpoint": "pinClaim" , "proofOfBurnTxid": "be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c", "cid": "bafybeied3zdwdiro7fqytyha2yfband4lwcrtozmf6shynylt3kexh26dq", "claimTxid": "c71e2f2cdf8658d90c61ac6183b8ffeeb359779807b317386044705d8352f0f2", "filename": "mutable-67ccefcca67097473e78ca10.json", "address": "bitcoincash:qqs2wrahl6azn9qdyrmp9ygeejqvzr8ruv7e9m30fr" }}
  *
  * @apiParam {string} endpoint      (required)
+ * @apiParam {string} proofOfBurnTxid Payment txid (field name retained; PS010 §5.2).
  *
  */
   // Process pin claim
@@ -181,11 +182,17 @@ class FilePinRPC {
     try {
       const result = await this.useCases.ipfs.processPinClaim(rpcData.payload.params)
 
+      // Report the real verdict. processPinClaim() soft-rejects (F2/F4/F6/F7,
+      // claim-binding failures, ...) with `{ success: false, details }`; those
+      // must not be returned to JSON-RPC clients as successes.
+      const success = result.success !== false
+
       return {
         endpoint: 'pinClaim',
-        success: true,
-        status: 200,
-        message: result.details
+        success,
+        status: success ? 200 : 422,
+        message: result.details,
+        details: result.details
       }
     } catch (err) {
       console.error('Error in pinClaim(): ', err)

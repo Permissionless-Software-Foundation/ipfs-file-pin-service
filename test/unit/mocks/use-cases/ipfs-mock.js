@@ -202,11 +202,50 @@ const paymentWrongAddressTxDetails = {
   isValidSlp: false
 }
 
+// Build claim TX details whose OP_RETURN field 2 names `paymentTxid`, per
+// PS010 §5.1: 6a04 00510000 | 20 <32-byte payment txid> | <cid> | <filename>.
+// Optional overrides let tests construct unparseable or mismatched claims.
+function pushData (bytes) {
+  return bytes.length.toString(16).padStart(2, '0') + bytes.toString('hex')
+}
+
+export function makeClaimTxDetails (opts = {}) {
+  const paymentTxid = (opts.paymentTxid || paymentValidTxDetails.txid).toLowerCase()
+  const cid = opts.cid || 'bafybeicd455l7c6mxiogptqcg6md474qmzzmzobgzu4vfms4wnek2hxguy'
+  const filename = opts.filename || 'test.txt'
+  const claimTxid = opts.claimTxid || '09555a14fd2de71a54c0317a8a22ae17bc43512116b063e263e41b3fc94f8905'
+  const scriptHex = opts.scriptHex || (
+    '6a0400510000' +
+    pushData(Buffer.from(paymentTxid, 'hex')) +
+    pushData(Buffer.from(cid)) +
+    pushData(Buffer.from(filename))
+  )
+
+  return {
+    txid: claimTxid,
+    hash: claimTxid,
+    version: 2,
+    size: 300,
+    locktime: 0,
+    vin: [],
+    vout: [
+      { value: 0, n: 0, scriptPubKey: { asm: 'OP_RETURN', hex: scriptHex } },
+      { value: 0.002, n: 1, scriptPubKey: { asm: '', hex: '' } }
+    ],
+    blockheight: 850002,
+    confirmations: 3,
+    time: 1703639914,
+    blocktime: 1703639914,
+    isValidSlp: false
+  }
+}
+
 export default {
   pobValidTxDetails01,
   claimValidTxDetails01,
   paymentValidTxDetails,
   paymentWrongAddressTxDetails,
+  makeClaimTxDetails,
   PAYOUT_ADDRESS,
   OTHER_ADDRESS
 }
