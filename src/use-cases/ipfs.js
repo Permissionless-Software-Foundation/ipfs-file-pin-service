@@ -27,7 +27,7 @@ import fs from 'fs'
 import PinEntity from '../entities/pin.js'
 import config from '../../config/index.js'
 import LocalPinsEntity from '../entities/local-pins.js'
-import { sumSatsToPayout, validatePayment, normalizeAddress } from './bch-payment.js'
+import { sumSatsToPayout, validatePayment, normalizeMainnetAddress } from './bch-payment.js'
 
 // Lighthouse mirror defaults. Every pinned file is a plain (unwrapped) single
 // file, so the query string asks for a plain CIDv1 / raw-leaves import with no
@@ -417,7 +417,9 @@ class IpfsUseCases {
       }
 
       try {
-        normalizeAddress(epoch.poolAddress)
+        // Mainnet only: a testnet/chipnet pool address must never be served as
+        // the payment address (fail closed, 503).
+        normalizeMainnetAddress(epoch.poolAddress)
       } catch (err) {
         const configErr = new Error(`The current pool-registry pool address is not usable (${err.message}). Refusing to serve a payment address.`)
         configErr.status = 503
@@ -448,8 +450,9 @@ class IpfsUseCases {
 
     try {
       // Fail closed if the operator configured an address that cannot be used
-      // for payment comparison.
-      normalizeAddress(address)
+      // for payment comparison. Mainnet only: PAYOUT_ADDRESS must be a
+      // `bitcoincash:` address.
+      normalizeMainnetAddress(address)
     } catch (err) {
       const configErr = new Error(`PAYOUT_ADDRESS is not a usable address (${err.message}). Refusing to serve a payment address.`)
       configErr.status = 503

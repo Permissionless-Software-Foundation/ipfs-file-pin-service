@@ -8,6 +8,11 @@ fallback price and no mode flag — a v2.0.0 pin-service simply does not validat
 v1.0.0 (token burn) claims. See `memory/life/projects/cash-flows/specs/ps010-bch-draft.md`
 for the normative rules.
 
+**Mainnet only.** This service never operates on testnet or chipnet.
+`PAYOUT_ADDRESS`, registry pool addresses (announced or seeded) and every
+address used for payment comparison must be mainnet (`bitcoincash:`) CashAddr;
+any other network prefix fails closed with a distinct message.
+
 There are **two BCH validation tiers**:
 
 1. **Phase-1 static (default).** `PAYOUT_ADDRESS` + `SATS_PER_MB` are the only
@@ -148,6 +153,9 @@ requiredSats({ fileSizeBytes, satsPerMb }) =
   an address whose payload contradicts its declared size is rejected with a
   distinct message. Token-aware (`simpleledger:` / `S:`) forms and non-BCH
   prefixes are rejected; P2SH20 and P2SH32 payloads are never conflated.
+  Validation is mainnet-only: the decoder accepts `bchtest`/`bchreg` for
+  reference parity, but a payout/pool address on any other network is rejected
+  before comparison (F8) and never served as a payment address.
 - **Sats paid**: `satsPaid = Σ vout[i].value` over outputs whose normalized
   payload equals the payout address. Multiple payout outputs all count; change
   and other outputs never count.

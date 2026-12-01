@@ -8,7 +8,9 @@ import { assert } from 'chai'
 // Local libraries
 import {
   decodeCashAddress,
+  decodeMainnetAddress,
   normalizeAddress,
+  normalizeMainnetAddress,
   sumSatsToPayout,
   minimumAcceptedSats,
   validatePayment
@@ -31,6 +33,13 @@ const P2SH20_ADDRESS = 'bitcoincash:prq0lmsqqqqqqqqqqqqqqqqqqqqqqqqqqq4newya47'
 
 // A P2SH32 address (32-byte hash of 0x11), generated with the reference encoder.
 const P2SH32_ADDRESS = 'bitcoincash:pvg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zch7f55mh'
+
+// The same P2SH32 payload as P2SH32_ADDRESS, encoded for testnet. The decoder
+// accepts it for reference parity; no validation entry point may.
+const TESTNET_P2SH32_ADDRESS = 'bchtest:pvg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zms0hv8w9'
+
+// A chipnet-style regtest encoding of the same payload.
+const BCHREG_P2SH32_ADDRESS = 'bchreg:pvg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zw6aatsed'
 
 // A deliberately invalid encoding: version byte declares P2SH20 (size bits 0)
 // but the payload carries a 32-byte hash. The checksum is valid, so only the
@@ -166,6 +175,55 @@ describe('#bch-payment', () => {
         assert.include(err.message, 'Unsupported address prefix')
       }
     })
+
+    it('should still decode a testnet address (reference parity; validation rejects it)', () => {
+      const result = decodeCashAddress(TESTNET_PAYOUT_ADDRESS)
+
+      assert.equal(result.prefix, 'bchtest')
+      assert.equal(result.lockingPayload, 'bchtest:P2PKH:efb0b43fb6c6afb927cdb90e98409acdec16e12f')
+    })
+  })
+
+  describe('#decodeMainnetAddress / #normalizeMainnetAddress', () => {
+    it('should accept a mainnet address', () => {
+      const result = decodeMainnetAddress(PAYOUT_ADDRESS)
+
+      assert.equal(result.prefix, 'bitcoincash')
+      assert.equal(normalizeMainnetAddress(PAYOUT_ADDRESS), `bitcoincash:P2PKH:${result.hash}`)
+    })
+
+    it('should normalize a prefix-less mainnet address to a bitcoincash: payload', () => {
+      const result = normalizeMainnetAddress(PAYOUT_ADDRESS.replace('bitcoincash:', ''))
+
+      assert.equal(result, 'bitcoincash:P2PKH:efb0b43fb6c6afb927cdb90e98409acdec16e12f')
+    })
+
+    it('should accept a mainnet P2SH32 pool address', () => {
+      assert.equal(normalizeMainnetAddress(P2SH32_ADDRESS), `bitcoincash:P2SH32:${'11'.repeat(32)}`)
+    })
+
+    it('should reject a testnet address with a distinct mainnet-only message', () => {
+      try {
+        decodeMainnetAddress(TESTNET_P2SH32_ADDRESS)
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'not a mainnet (bitcoincash:) address')
+        assert.include(err.message, 'bchtest')
+        assert.include(err.message, 'mainnet only')
+      }
+    })
+
+    it('should reject a bchreg address', () => {
+      try {
+        normalizeMainnetAddress(BCHREG_P2SH32_ADDRESS)
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'bchreg')
+        assert.include(err.message, 'mainnet only')
+      }
+    })
   })
 
   describe('#normalizeAddress', () => {
@@ -250,6 +308,32 @@ describe('#bch-payment', () => {
       } catch (err) {
         assert.include(err.message, 'Invalid CashAddr')
       }
+    })
+
+    it('should throw for a testnet payout address instead of comparing it', () => {
+      const txDetails = paymentTx([
+        { value: 0.00002, n: 0, scriptPubKey: { addresses: [PAYOUT_ADDRESS] } }
+      ])
+
+      try {
+        sumSatsToPayout({ txDetails, payoutAddress: TESTNET_PAYOUT_ADDRESS })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'not a mainnet (bitcoincash:) address')
+      }
+    })
+
+    it('should never count a testnet output address as payment to the mainnet payout', () => {
+      const txDetails = paymentTx([
+        { value: 1, n: 0, scriptPubKey: { addresses: [TESTNET_PAYOUT_ADDRESS] } }
+      ])
+
+      const result = sumSatsToPayout({ txDetails, payoutAddress: PAYOUT_ADDRESS })
+
+      assert.equal(result.satsPaid, 0)
+      assert.equal(result.matchedOutputs, 0)
+      assert.equal(result.canonicalizationErrors, 1)
     })
 
     it('should throw if the TX has no vout array', () => {
@@ -374,6 +458,19 @@ describe('#bch-payment', () => {
 
       assert.equal(result.valid, false)
       assert.include(result.details, 'F8')
+    })
+
+    it('should fail closed when PAYOUT_ADDRESS is a testnet address (F8, mainnet only)', () => {
+      const result = validatePayment({
+        satsPaid: 100000,
+        fileSizeBytes: 1000,
+        satsPerMb: 2000,
+        payoutAddress: TESTNET_PAYOUT_ADDRESS
+      })
+
+      assert.equal(result.valid, false)
+      assert.include(result.details, 'F8')
+      assert.include(result.details, 'mainnet')
     })
 
     it('should reject everything when BCH payments are disabled', () => {

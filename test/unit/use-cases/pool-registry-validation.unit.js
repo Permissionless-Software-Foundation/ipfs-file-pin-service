@@ -19,6 +19,11 @@ import config from '../../../config/index.js'
 const CONTROLLER = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
 const POOL_A = 'bitcoincash:p0qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvqc6rzpwlt'
 const POOL_B = 'bitcoincash:pvg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zch7f55mh'
+// The same P2SH32 payload as POOL_A, encoded for testnet. A poisoned epoch row
+// must never be served, even if it somehow reached the epoch table.
+const POOL_A_TESTNET = 'bchtest:p0qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvqmajuea2e'
+// The same P2PKH payload as PAYOUT_ADDRESS, encoded for testnet.
+const TESTNET_PAYOUT_ADDRESS = 'bchtest:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9u0sut59ll'
 const TXID_E0 = 'aa'.repeat(32)
 const TXID_E1 = 'bb'.repeat(32)
 const PAYMENT_TXID = 'cc'.repeat(32)
@@ -160,6 +165,22 @@ describe('#pool-registry-validation', () => {
     }
   }
 
+  // A registry double whose every method is a tripwire. It is installed while the
+  // registry is meant to be unset, to prove the default-off path never consults it.
+  function tripwireRegistry () {
+    const boom = () => { throw new Error('the pool registry must not be consulted while POOL_REGISTRY_CONTROLLER is unset') }
+    return {
+      enabled: false,
+      ensureFresh: boom,
+      getCurrentEpoch: boom,
+      getEpochAtHeight: boom,
+      list: boom,
+      getFreshness: boom,
+      getStatus: boom,
+      getBlockHeight: boom
+    }
+  }
+
   it('should keep the Phase-1 payment-address response byte-identical when the registry is unset', async () => {
     uut.config.poolRegistryController = null
     uut.config.poolRegistryEnabled = false
@@ -168,6 +189,64 @@ describe('#pool-registry-validation', () => {
     const result = await uut.getPaymentAddress()
 
     assert.deepEqual(result, { address: PAYOUT_ADDRESS, satsPerMb: 2000 })
+  })
+
+  it('should serve the static mainnet config without ever consulting the registry when it is unset', async () => {
+    uut.config.poolRegistryController = null
+    uut.config.poolRegistryEnabled = false
+    uut.adapters.poolRegistry = tripwireRegistry()
+
+    assert.isFalse(uut._registryEnabled())
+    assert.deepEqual(await uut.getPaymentAddress(), { address: PAYOUT_ADDRESS, satsPerMb: 2000 })
+    assert.deepEqual(await uut.getPoolRegistry(), { success: true, epochs: [] })
+  })
+
+  it('should fail closed on a testnet PAYOUT_ADDRESS at payment-address serving (registry unset)', async () => {
+    uut.config.poolRegistryController = null
+    uut.config.poolRegistryEnabled = false
+    delete uut.adapters.poolRegistry
+    uut.config.payoutAddress = TESTNET_PAYOUT_ADDRESS
+
+    try {
+      await uut.getPaymentAddress()
+
+      assert.fail('Unexpected code path')
+    } catch (err) {
+      assert.equal(err.status, 503)
+      assert.include(err.message, 'PAYOUT_ADDRESS is not a usable address')
+      assert.include(err.message, 'not a mainnet (bitcoincash:) address')
+      assert.include(err.message, 'mainnet only')
+    }
+  })
+
+  it('should fail closed on a testnet pool address at payment-address serving (registry tier)', async () => {
+    uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A_TESTNET, 900000, 2000)])
+
+    try {
+      await uut.getPaymentAddress()
+
+      assert.fail('Unexpected code path')
+    } catch (err) {
+      assert.equal(err.status, 503)
+      assert.include(err.message, 'pool address is not usable')
+      assert.include(err.message, 'not a mainnet (bitcoincash:) address')
+    }
+  })
+
+  it('should reject a claim priced by a testnet PAYOUT_ADDRESS on the default-off path', async () => {
+    uut.config.poolRegistryController = null
+    uut.config.poolRegistryEnabled = false
+    delete uut.adapters.poolRegistry
+    uut.config.payoutAddress = TESTNET_PAYOUT_ADDRESS
+
+    const payment = paymentTx([pay(PAYOUT_ADDRESS, 2000)])
+    stubClaim({ payment, claimHeight: 915000 })
+
+    const result = await uut.processPinClaim(inObj())
+
+    assert.equal(result.success, false)
+    assert.include(result.details, 'F8')
+    assert.include(result.details, 'mainnet')
   })
 
   it('should return the current epoch from the payment-address endpoint when the registry is enabled', async () => {

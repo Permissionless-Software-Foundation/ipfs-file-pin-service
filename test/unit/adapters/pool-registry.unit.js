@@ -25,6 +25,9 @@ const POOL_A = 'bitcoincash:p0qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqv
 const POOL_B = 'bitcoincash:pvg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zch7f55mh'
 // A valid P2SH20 address, used only to prove a non-P2SH32 announcement is rejected.
 const POOL_P2SH20 = 'bitcoincash:prq0lmsqqqqqqqqqqqqqqqqqqqqqqqqqqq4newya47'
+// The same P2SH32 pool payload as POOL_A, encoded for testnet. The shared PS010
+// codec accepts it, so intake is the only place that can reject it.
+const POOL_A_TESTNET = 'bchtest:p0qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvqmajuea2e'
 
 const TXID_GENESIS = '11'.repeat(32)
 const TXID_CHILD = '22'.repeat(32)
@@ -419,6 +422,29 @@ describe('#pool-registry-adapter', () => {
     assert.equal(result.accepted, 0)
     assert.deepEqual(await uut.list(), [])
     assert.isTrue(errorStub.calledWithMatch(sinon.match(/poolCashAddr must be a P2SH32 address/)))
+  })
+
+  it('should reject a PSP1 announcement whose pool address is testnet/chipnet (mainnet only)', async () => {
+    const tx = announcementTx({ txid: TXID_GENESIS, height: 100, poolCashAddr: POOL_A_TESTNET })
+    const { uut } = build({ history: [{ tx_hash: TXID_GENESIS, height: 100 }], txs: [tx] })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 0)
+    assert.deepEqual(await uut.list(), [])
+    assert.isTrue(errorStub.calledWithMatch(sinon.match(/not a mainnet \(bitcoincash:\) address/)))
+    assert.isTrue(errorStub.calledWithMatch(sinon.match(/bchtest/)))
+  })
+
+  it('should refuse a non-mainnet bootstrap seed pool address at startup', () => {
+    assert.throws(
+      () => build({
+        config: registryConfig({
+          poolRegistrySeed: { address: POOL_A_TESTNET, validFromHeight: 500, satsPerMb: 1000 }
+        })
+      }),
+      /POOL_REGISTRY_SEED_ADDRESS must be a mainnet pool address.*mainnet only/
+    )
   })
 
   it('should skip and log a malformed PSP1 record', async () => {

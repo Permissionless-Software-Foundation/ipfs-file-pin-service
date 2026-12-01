@@ -27,7 +27,7 @@ import {
 // Local libraries
 import config from '../../config/index.js'
 import PoolRegistryModel from './localdb/models/pool-registry.js'
-import { decodeCashAddress } from '../use-cases/bch-payment.js'
+import { decodeCashAddress, decodeMainnetAddress } from '../use-cases/bch-payment.js'
 
 const TX_BATCH_SIZE = 20
 
@@ -159,6 +159,18 @@ class PoolRegistry {
       }
       this.normalizedController = controller.lockingPayload
       this.controllerScriptHex = `76a914${controller.hash}88ac`
+
+      // The optional bootstrap seed is a pool address, so it is mainnet-only too:
+      // a seed announced for another network must never be stored, because a
+      // stored epoch can validate claims.
+      const seedAddress = this.config.poolRegistrySeed && this.config.poolRegistrySeed.address
+      if (seedAddress) {
+        try {
+          decodeMainnetAddress(seedAddress)
+        } catch (err) {
+          throw new Error(`POOL_REGISTRY_SEED_ADDRESS must be a mainnet pool address: ${err.message}.`)
+        }
+      }
     }
 
     // Bind subfunctions
@@ -386,10 +398,12 @@ class PoolRegistry {
     if (typeof decoded.poolCashAddr !== 'string' || !decoded.poolCashAddr) {
       throw new Error('poolCashAddr is missing')
     }
-    // A pool deposit address is a CashScript P2SH32 contract. Accepting a
-    // P2PKH or P2SH20 announcement would let an epoch point payments at an
-    // address that is not the pool, so fail closed with a distinct reason.
-    const pool = decodeCashAddress(decoded.poolCashAddr)
+    // A pool deposit address is a CashScript P2SH32 contract on mainnet.
+    // Accepting a P2PKH or P2SH20 announcement would let an epoch point payments
+    // at an address that is not the pool, so fail closed with a distinct reason.
+    // The network is checked first: an epoch announced for a testnet/chipnet
+    // pool must never validate mainnet claims, so it gets its own reason.
+    const pool = decodeMainnetAddress(decoded.poolCashAddr)
     if (pool.type !== 1 || pool.addressType !== 'P2SH32') {
       throw new Error(`poolCashAddr must be a P2SH32 address with a 32-byte hash; got ${pool.addressType} with a ${pool.hash.length / 2}-byte hash`)
     }

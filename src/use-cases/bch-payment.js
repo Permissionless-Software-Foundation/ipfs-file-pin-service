@@ -10,6 +10,10 @@
 
   This module is pure: no wallet, no database, no config import. That keeps the
   rules unit-testable and keeps the F-code reasons (PS010 §7.3) checkable.
+
+  Mainnet only: the decoder accepts `bchtest`/`bchreg` for reference parity, but
+  every validation entry point requires a `bitcoincash:` address (see
+  decodeMainnetAddress()). This project never operates on testnet or chipnet.
 */
 
 // Local libraries
@@ -20,8 +24,15 @@ const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
 const GENERATORS = [0x98f2bc8e61, 0x79b76d99e2, 0xf33e5fb3c4, 0xae2eabe2a8, 0x1e4f43e470]
 const CHECKSUM_LENGTH = 8
 
-// Accepted network prefixes. PS010 Phase 1 operates on BCH mainnet.
+// Accepted network prefixes. The decoder stays permissive for parity with the
+// PS010 reference implementations, which also accept `bchtest`/`bchreg`. Every
+// validation entry point in this service is mainnet-only; see
+// decodeMainnetAddress() below.
 const PREFIXES = ['bitcoincash', 'bchtest', 'bchreg']
+
+// This project never operates on testnet or chipnet. PS010 allows the network
+// prefix to vary; our deployment does not.
+const MAINNET_PREFIX = 'bitcoincash'
 
 // Token-aware (SLP) address forms. These are explicitly NOT accepted: PS010
 // §7.1 step 3 says do not require or accept a token-aware form.
@@ -195,8 +206,33 @@ export function decodeCashAddress (address) {
   }
 }
 
-// Return the canonical locking payload for an address, for comparison.
-// Display strings are never compared (PS010 §7.1 step 3).
+// Decode an address that must be a mainnet (bitcoincash:) address.
+//
+// decodeCashAddress() stays permissive on purpose (reference parity), but no
+// validation entry point may accept a testnet/chipnet address: this project
+// never operates on testnet or chipnet. A prefix-less address is mainnet by
+// spec, so it passes and reports prefix 'bitcoincash'.
+export function decodeMainnetAddress (address) {
+  const decoded = decodeCashAddress(address)
+
+  if (decoded.prefix !== MAINNET_PREFIX) {
+    throw new Error(`Address is not a mainnet (${MAINNET_PREFIX}:) address: prefix "${decoded.prefix}" is rejected because this service operates on mainnet only`)
+  }
+
+  return decoded
+}
+
+// Return the canonical mainnet locking payload for an address, for comparison.
+// Display strings are never compared (PS010 §7.1 step 3). This is the gate every
+// payout/pool address used in a payment comparison goes through, so a
+// non-mainnet address fails closed instead of being compared at all.
+export function normalizeMainnetAddress (address) {
+  return decodeMainnetAddress(address).lockingPayload
+}
+
+// Network-aware canonical payload. Kept for decode/comparison parity with the
+// reference implementation: it distinguishes mainnet from testnet rather than
+// rejecting one. Validation code must use normalizeMainnetAddress() instead.
 export function normalizeAddress (address) {
   return decodeCashAddress(address).lockingPayload
 }
@@ -247,8 +283,9 @@ export function sumSatsToPayout (inObj = {}) {
     throw new Error('sumSatsToPayout() requires txDetails with a vout array')
   }
 
-  // F8: fail closed if the configured address is not comparable.
-  const normalizedPayout = normalizeAddress(payoutAddress)
+  // F8: fail closed if the configured address is not a comparable mainnet
+  // address. A testnet/chipnet payout address must never be compared at all.
+  const normalizedPayout = normalizeMainnetAddress(payoutAddress)
 
   let satsPaid = 0
   let matchedOutputs = 0
@@ -268,7 +305,9 @@ export function sumSatsToPayout (inObj = {}) {
     for (const address of addresses) {
       let normalized
       try {
-        normalized = normalizeAddress(address)
+        // Output addresses are compared, so they must be mainnet too. A
+        // non-mainnet output simply never counts as payment.
+        normalized = normalizeMainnetAddress(address)
       } catch (err) {
         // F8: an output address that cannot be normalized simply never matches.
         canonicalizationErrors++
@@ -341,9 +380,9 @@ export function validatePayment (inObj = {}) {
     }
   }
 
-  // F8: the configured payout address must be comparable.
+  // F8: the configured payout address must be a comparable mainnet address.
   try {
-    normalizeAddress(payoutAddress)
+    normalizeMainnetAddress(payoutAddress)
   } catch (err) {
     return {
       valid: false,
@@ -391,4 +430,4 @@ export function validatePayment (inObj = {}) {
   }
 }
 
-export default { requiredSats, decodeCashAddress, normalizeAddress, sumSatsToPayout, minimumAcceptedSats, validatePayment }
+export default { requiredSats, decodeCashAddress, decodeMainnetAddress, normalizeAddress, normalizeMainnetAddress, sumSatsToPayout, minimumAcceptedSats, validatePayment }
