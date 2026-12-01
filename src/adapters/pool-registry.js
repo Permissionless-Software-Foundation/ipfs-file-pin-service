@@ -8,7 +8,8 @@
 
   This module never signs or broadcasts a transaction. It only reads the wallet
   address history the service already uses (`getTransactions` / `getTxData` on
-  minimal-slp-wallet) and writes Mongo documents.
+  minimal-slp-wallet), the wallet's block-header API, and writes Mongo
+  documents.
 
   Auth is the interim bootstrap tier from PS010 §4.2: the first input's prevout
   address must canonicalize to POOL_REGISTRY_CONTROLLER. The long-term council
@@ -34,9 +35,22 @@ function isSafeNonNegativeInteger (value) {
   return Number.isSafeInteger(value) && value >= 0
 }
 
-// Normalize the shapes minimal-slp-wallet returns for address history.
+function isSafePositiveInteger (value) {
+  return Number.isSafeInteger(value) && value > 0
+}
+
+// Normalize the shapes minimal-slp-wallet / bch-js return for address history.
+// An unrecognised shape is an error, not an empty history: treating it as empty
+// would mark the sync fresh and silently keep stale epochs authoritative.
 function historyEntries (data) {
-  const list = Array.isArray(data) ? data : (data && Array.isArray(data.transactions) ? data.transactions : [])
+  let list
+  if (Array.isArray(data)) {
+    list = data
+  } else if (data && Array.isArray(data.transactions)) {
+    list = data.transactions
+  } else {
+    throw new Error('PoolRegistry: unrecognised address-history response shape.')
+  }
 
   return list
     .map(entry => ({
@@ -44,6 +58,12 @@ function historyEntries (data) {
       height: Number(entry.height)
     }))
     .filter(entry => /^[0-9a-f]{64}$/.test(entry.txid) && Number.isFinite(entry.height))
+}
+
+function txDataList (data) {
+  if (Array.isArray(data)) return data
+  if (data && Array.isArray(data.txData)) return data.txData
+  return []
 }
 
 function txScriptHex (txDetails) {
@@ -77,7 +97,9 @@ function epochFromDoc (doc) {
     registryTxid: doc.registryTxid,
     prevRegistryTxid: doc.prevRegistryTxid,
     controllerAddress: doc.controllerAddress,
-    height: doc.height
+    height: doc.height,
+    // Derived from the txid for documents written before isSeed existed.
+    isSeed: doc.isSeed === true || doc.registryTxid === 'seed'
   }
 }
 
@@ -90,17 +112,31 @@ class PoolRegistry {
     this.wallet = localConfig.wallet || null
 
     this.enabled = !!this.config.poolRegistryController
-    this.syncMs = isSafeNonNegativeInteger(this.config.poolRegistrySyncMs)
+    this.syncMs = isSafePositiveInteger(this.config.poolRegistrySyncMs)
       ? this.config.poolRegistrySyncMs
       : 300000
+    this.maxStalenessMs = isSafePositiveInteger(this.config.poolRegistryMaxStalenessMs)
+      ? this.config.poolRegistryMaxStalenessMs
+      : this.syncMs * 3
     this.historyFrom = isSafeNonNegativeInteger(this.config.poolRegistryHistoryFrom)
       ? this.config.poolRegistryHistoryFrom
       : 0
 
+    // Successful-sync metadata. lastSyncAt is only advanced on success, so it is
+    // safe to use as the freshness clock. A failed sync leaves the previous
+    // good value in place and records the error for /ipfs/pool-registry.
     this.lastSyncAt = 0
+    this.lastSyncOk = false
+    this.lastError = null
     this.syncPromise = null
     this.timer = null
     this.normalizedController = null
+
+    // Immutable blockhash -> height lookups are memoised. The chain tip is
+    // cached for one refresh interval because it does move.
+    this._blockHeightCache = new Map()
+    this._tipHeight = null
+    this._tipAt = 0
 
     if (this.enabled) {
       // Config already validates this at startup. Keep the guard here too so a
@@ -113,6 +149,10 @@ class PoolRegistry {
     this.ensureFresh = this.ensureFresh.bind(this)
     this.getEpochAtHeight = this.getEpochAtHeight.bind(this)
     this.getCurrentEpoch = this.getCurrentEpoch.bind(this)
+    this.getBlockHeight = this.getBlockHeight.bind(this)
+    this.getChainTipHeight = this.getChainTipHeight.bind(this)
+    this.getFreshness = this.getFreshness.bind(this)
+    this.getStatus = this.getStatus.bind(this)
     this.list = this.list.bind(this)
     this.start = this.start.bind(this)
     this.stop = this.stop.bind(this)
@@ -136,8 +176,99 @@ class PoolRegistry {
     return wallet
   }
 
-  // Return the authority address history, newest-first as the wallet reports
-  // it, filtered to the configured block-height floor.
+  _blockchainApi () {
+    const wallet = this._walletStack()
+    const bchjs = wallet.bchjs || (wallet.bchWallet && wallet.bchWallet.bchjs)
+    const blockchain = bchjs && bchjs.Blockchain
+
+    if (!blockchain || typeof blockchain.getBlockHeader !== 'function') {
+      throw new Error('PoolRegistry wallet does not expose bchjs.Blockchain.getBlockHeader().')
+    }
+
+    return blockchain
+  }
+
+  // Resolve a blockhash to its height through the wallet's block-header API.
+  // Block heights are immutable, so a successful lookup is cached forever.
+  async getBlockHeight (blockhash) {
+    if (typeof blockhash !== 'string' || !/^[0-9a-f]{64}$/i.test(blockhash)) {
+      throw new Error(`PoolRegistry: invalid blockhash: ${String(blockhash)}`)
+    }
+
+    const key = blockhash.toLowerCase()
+    if (this._blockHeightCache.has(key)) return this._blockHeightCache.get(key)
+
+    const blockchain = this._blockchainApi()
+    const response = await blockchain.getBlockHeader(blockhash)
+    const header = Array.isArray(response) ? response[0] : response
+    const height = Number(header && (header.height ?? header.blockheight))
+
+    if (!isSafeNonNegativeInteger(height) || height <= 0) {
+      throw new Error(`PoolRegistry: block header for ${blockhash} has no usable height.`)
+    }
+
+    this._blockHeightCache.set(key, height)
+    return height
+  }
+
+  // Current chain tip height, used to decide which epoch is actually active.
+  // The lookup is cached for one refresh interval so a claim burst does not
+  // hammer the wallet. A failed lookup throws; callers fail closed.
+  async getChainTipHeight ({ force = false } = {}) {
+    const now = Date.now()
+    if (!force &&
+      isSafeNonNegativeInteger(this._tipHeight) &&
+      this._tipAt > 0 &&
+      (now - this._tipAt) < this.syncMs) {
+      return this._tipHeight
+    }
+
+    const blockchain = this._blockchainApi()
+    if (typeof blockchain.getBlockCount !== 'function') {
+      throw new Error('PoolRegistry wallet does not expose bchjs.Blockchain.getBlockCount().')
+    }
+
+    const raw = await blockchain.getBlockCount()
+    const height = Number(raw)
+    if (!isSafeNonNegativeInteger(height)) {
+      throw new Error(`PoolRegistry: chain tip height is not a usable block height: ${String(raw)}`)
+    }
+
+    this._tipHeight = height
+    this._tipAt = now
+    return height
+  }
+
+  // Freshness decision used by the validation path. A registry that has never
+  // synced is stale; so is one whose last success is older than the configured
+  // bound, regardless of how recently a failed sync was attempted.
+  getFreshness () {
+    const now = Date.now()
+    const stale = !this.lastSyncAt || (now - this.lastSyncAt) > this.maxStalenessMs
+
+    return {
+      lastSyncAt: this.lastSyncAt,
+      lastSyncOk: this.lastSyncOk,
+      lastError: this.lastError,
+      maxStalenessMs: this.maxStalenessMs,
+      stale
+    }
+  }
+
+  getStatus () {
+    const freshness = this.getFreshness()
+    return {
+      lastSyncAt: freshness.lastSyncAt,
+      lastSyncOk: freshness.lastSyncOk,
+      lastError: freshness.lastError,
+      maxStalenessMs: freshness.maxStalenessMs
+    }
+  }
+
+  // Return the authority address history, filtered to the configured
+  // block-height floor. Sorted by height, then txid, for deterministic tests;
+  // same-height chain ordering is handled by the parent-link walk, not by this
+  // sort.
   async _fetchAuthorityHistory (address) {
     const wallet = this._walletStack()
 
@@ -153,19 +284,36 @@ class PoolRegistry {
     return historyEntries(data)
       // Registry announcements must be confirmed: height 0 means unconfirmed.
       .filter(entry => entry.height > 0 && entry.height >= this.historyFrom)
-      .sort((a, b) => a.height - b.height)
+      .sort((a, b) => (a.height - b.height) || a.txid.localeCompare(b.txid))
   }
 
-  // Fetch verbose TX data in the wallet's documented 20-txid batches.
+  // Fetch verbose TX data in the wallet's documented 20-txid batches. If one
+  // batch is rejected (a single bad txid can poison the whole batch), fall back
+  // to per-txid fetches and continue with whatever succeeds. A single bad
+  // announcement must not stop the registry from syncing everything else.
   async _fetchTxData (txids) {
     const wallet = this._walletStack()
     const out = []
 
     for (let i = 0; i < txids.length; i += TX_BATCH_SIZE) {
       const batch = txids.slice(i, i + TX_BATCH_SIZE)
-      const data = await wallet.getTxData(batch)
-      const list = Array.isArray(data) ? data : (data && Array.isArray(data.txData) ? data.txData : [])
-      out.push(...list)
+
+      try {
+        const data = await wallet.getTxData(batch)
+        out.push(...txDataList(data))
+        continue
+      } catch (err) {
+        console.error(`PoolRegistry: TX batch fetch failed (${err.message}); retrying ${batch.length} txids individually.`)
+      }
+
+      for (const txid of batch) {
+        try {
+          const data = await wallet.getTxData([txid])
+          out.push(...txDataList(data))
+        } catch (err) {
+          console.error(`PoolRegistry: could not fetch TX ${txid}; skipping it. ${err.message}`)
+        }
+      }
     }
 
     return out
@@ -177,6 +325,7 @@ class PoolRegistry {
   }
 
   // Insert the synthetic bootstrap epoch, but only when Mongo has no epochs.
+  // It is removed again by any successful on-chain sync (see _syncUnlocked).
   async _ensureSeed (epochs) {
     const seed = this.config.poolRegistrySeed
     if (!seed || epochs.length > 0) return epochs
@@ -203,8 +352,10 @@ class PoolRegistry {
   }
 
   // A decoded record must fit the Number-based Mongo model. Fail closed (skip)
-  // instead of rounding a height or a rate.
-  _validateRecord (decoded) {
+  // instead of rounding a height or a rate. `announcementHeight` is the TX's own
+  // block height: validFromHeight may be in the future (a pre-announcement) but
+  // may not be backdated below it, which would retroactively reprice history.
+  _validateRecord (decoded, announcementHeight) {
     if (!decoded || typeof decoded !== 'object') {
       throw new Error('decoded record is empty')
     }
@@ -220,6 +371,9 @@ class PoolRegistry {
     normalizeAddress(decoded.poolCashAddr)
     if (typeof decoded.prevRegistryTxid !== 'string' || !/^[0-9a-f]{64}$/.test(decoded.prevRegistryTxid)) {
       throw new Error(`prevRegistryTxid is not a 32-byte hex txid: ${String(decoded.prevRegistryTxid)}`)
+    }
+    if (isSafeNonNegativeInteger(announcementHeight) && decoded.validFromHeight < announcementHeight) {
+      throw new Error(`validFromHeight ${decoded.validFromHeight} is below its own block height ${announcementHeight}`)
     }
   }
 
@@ -244,7 +398,8 @@ class PoolRegistry {
 
   // Refresh the registry if the last successful sync is older than the
   // configured interval. Called on boot, on the refresh timer, and before BCH
-  // validation.
+  // validation. Validation passes force:false and separately enforces the
+  // bounded staleness clock.
   async ensureFresh ({ force = false } = {}) {
     if (!this.enabled) return false
 
@@ -265,6 +420,18 @@ class PoolRegistry {
     if (this.syncPromise) return this.syncPromise
 
     this.syncPromise = this._syncUnlocked()
+      .then(result => {
+        // Only a completed sync advances the freshness clock.
+        this.lastSyncAt = Date.now()
+        this.lastSyncOk = true
+        this.lastError = null
+        return result
+      })
+      .catch(err => {
+        this.lastSyncOk = false
+        this.lastError = err && err.message ? err.message : String(err)
+        throw err
+      })
       .finally(() => { this.syncPromise = null })
 
     return this.syncPromise
@@ -297,77 +464,98 @@ class PoolRegistry {
     const known = new Set(epochs.map(epoch => epoch.registryTxid))
     const candidates = history.filter(entry => !known.has(entry.txid))
 
-    if (candidates.length === 0) {
-      this.lastSyncAt = Date.now()
-      return { enabled: true, accepted: 0, scanned: history.length, epochs }
-    }
-
-    const txDetails = await this._fetchTxData(candidates.map(entry => entry.txid))
-    const detailsByTxid = new Map()
-    for (const details of txDetails) {
-      if (details && details.txid) detailsByTxid.set(String(details.txid).toLowerCase(), details)
-    }
-
-    let accepted = 0
-    let previousTip = tip
-
-    for (const candidate of candidates) {
-      const details = detailsByTxid.get(candidate.txid)
-      if (!details) {
-        console.error(`PoolRegistry: no TX data for authority-history TX ${candidate.txid}; skipping.`)
-        continue
+    // Decode, validate and authenticate every candidate first. The parent-link
+    // walk below is then independent of address-history order; this is what
+    // lets two announcements mined in the same block resolve parent -> child.
+    const records = []
+    if (candidates.length > 0) {
+      const txDetails = await this._fetchTxData(candidates.map(entry => entry.txid))
+      const detailsByTxid = new Map()
+      for (const details of txDetails) {
+        if (details && details.txid) detailsByTxid.set(String(details.txid).toLowerCase(), details)
       }
 
-      const scriptHex = txScriptHex(details)
-      if (!isPsP1(scriptHex)) continue
-
-      let decoded
-      try {
-        decoded = decodeAnnouncement(scriptHex)
-      } catch (err) {
-        console.error(`PoolRegistry: malformed PSP1 announcement in TX ${candidate.txid}: ${err.message}. Skipping.`)
-        continue
-      }
-      if (!decoded) continue
-
-      try {
-        this._validateRecord(decoded)
-      } catch (err) {
-        console.error(`PoolRegistry: invalid PSP1 record in TX ${candidate.txid}: ${err.message}. Skipping.`)
-        continue
-      }
-
-      if (!this._isAuthorised(details)) {
-        console.error(`PoolRegistry: TX ${candidate.txid} is a PSP1 announcement but its first input is not the configured controller ${controller}. Rejecting.`)
-        continue
-      }
-
-      const expectedPrev = tip ? tip.registryTxid : ZERO_TXID
-      if (decoded.prevRegistryTxid !== expectedPrev) {
-        const forkedTip = tip && previousTip && tip.registryTxid !== previousTip.registryTxid &&
-          decoded.prevRegistryTxid === previousTip.registryTxid
-
-        if (forkedTip) {
-          console.error(`PoolRegistry: forked tip at ${tip.registryTxid}. TX ${candidate.txid} is a second child of ${previousTip.registryTxid}. Rejecting.`)
-        } else {
-          console.error(`PoolRegistry: chain gap or unknown parent for TX ${candidate.txid}: prevRegistryTxid ${decoded.prevRegistryTxid}, expected ${expectedPrev}. Rejecting.`)
+      for (const candidate of candidates) {
+        const details = detailsByTxid.get(candidate.txid)
+        if (!details) {
+          console.error(`PoolRegistry: no TX data for authority-history TX ${candidate.txid}; skipping.`)
+          continue
         }
-        continue
+
+        const scriptHex = txScriptHex(details)
+        if (!isPsP1(scriptHex)) continue
+
+        let decoded
+        try {
+          decoded = decodeAnnouncement(scriptHex)
+        } catch (err) {
+          console.error(`PoolRegistry: malformed PSP1 announcement in TX ${candidate.txid}: ${err.message}. Skipping.`)
+          continue
+        }
+        if (!decoded) continue
+
+        try {
+          this._validateRecord(decoded, candidate.height)
+        } catch (err) {
+          console.error(`PoolRegistry: invalid PSP1 record in TX ${candidate.txid}: ${err.message}. Skipping.`)
+          continue
+        }
+
+        if (!this._isAuthorised(details)) {
+          console.error(`PoolRegistry: TX ${candidate.txid} is a PSP1 announcement but its first input is not the configured controller ${controller}. Rejecting.`)
+          continue
+        }
+
+        records.push({
+          txid: candidate.txid,
+          height: candidate.height,
+          decoded,
+          prev: decoded.prevRegistryTxid.toLowerCase()
+        })
+      }
+    }
+
+    // Deterministic parent-link follow: children keyed by prevRegistryTxid.
+    const childrenByPrev = new Map()
+    for (const record of records) {
+      if (!childrenByPrev.has(record.prev)) childrenByPrev.set(record.prev, [])
+      childrenByPrev.get(record.prev).push(record)
+    }
+
+    const processed = new Set()
+    let accepted = 0
+
+    while (true) {
+      const expectedPrev = tip ? tip.registryTxid.toLowerCase() : ZERO_TXID
+      const children = childrenByPrev.get(expectedPrev) || []
+      if (children.length === 0) break
+
+      // Total order, independent of address-history order. If a tip has more
+      // than one child, a fork exists: accept one deterministic child and log
+      // the rest. Every child is marked processed so the fork is not also
+      // reported as a chain gap.
+      children.sort((a, b) => (a.height - b.height) || a.txid.localeCompare(b.txid))
+      for (const child of children) processed.add(child.txid)
+
+      if (children.length > 1) {
+        const rejected = children.slice(1).map(child => child.txid).join(', ')
+        console.error(`PoolRegistry: forked tip at ${tip ? tip.registryTxid : ZERO_TXID}. Accepting deterministic child ${children[0].txid}; rejecting ${rejected}.`)
       }
 
-      if (tip && decoded.validFromHeight <= tip.validFromHeight) {
-        console.error(`PoolRegistry: TX ${candidate.txid} is not monotonic (validFromHeight ${decoded.validFromHeight} <= tip ${tip.validFromHeight}). Rejecting.`)
-        continue
+      const child = children[0]
+      if (tip && child.decoded.validFromHeight <= tip.validFromHeight) {
+        console.error(`PoolRegistry: TX ${child.txid} is not monotonic (validFromHeight ${child.decoded.validFromHeight} <= tip ${tip.validFromHeight}). Rejecting.`)
+        break
       }
 
       const doc = {
-        registryTxid: candidate.txid,
-        poolAddress: decoded.poolCashAddr,
-        validFromHeight: decoded.validFromHeight,
-        satsPerMb: decoded.satsPerMb,
-        prevRegistryTxid: decoded.prevRegistryTxid,
+        registryTxid: child.txid,
+        poolAddress: child.decoded.poolCashAddr,
+        validFromHeight: child.decoded.validFromHeight,
+        satsPerMb: child.decoded.satsPerMb,
+        prevRegistryTxid: child.decoded.prevRegistryTxid,
         controllerAddress: controller,
-        height: candidate.height,
+        height: child.height,
         isSeed: false,
         createdAt: new Date()
       }
@@ -378,20 +566,28 @@ class PoolRegistry {
         { upsert: true, new: true, setDefaultsOnInsert: true }
       )
 
-      // The first accepted on-chain announcement supersedes the bootstrap seed.
-      if (seedPresent) {
-        await this.Model.deleteMany({ registryTxid: 'seed' })
-        epochs = epochs.filter(epoch => epoch.registryTxid !== 'seed')
-        seedPresent = false
-      }
-
       epochs.push(epochFromDoc(doc))
-      previousTip = tip
       tip = doc
       accepted++
     }
 
-    this.lastSyncAt = Date.now()
+    // Anything not reachable from the accepted tip is either an orphan with an
+    // unknown parent or a branch behind a fork. Log it loudly instead of
+    // silently ignoring it.
+    for (const record of records) {
+      if (processed.has(record.txid)) continue
+      console.error(`PoolRegistry: chain gap or unknown parent for TX ${record.txid}: prevRegistryTxid ${record.prev}, expected ${tip ? tip.registryTxid : ZERO_TXID}. Rejecting.`)
+    }
+
+    // Seed policy: the seed is a bootstrap placeholder only. Once an on-chain
+    // sync has succeeded, even with zero announcements, it is not a safe source
+    // of truth and must never validate a claim again. Claims fail closed until
+    // a real on-chain epoch is announced.
+    if (seedPresent) {
+      await this.Model.deleteMany({ registryTxid: 'seed' })
+      epochs = epochs.filter(epoch => epoch.registryTxid !== 'seed')
+      seedPresent = false
+    }
 
     return {
       enabled: true,
@@ -414,10 +610,28 @@ class PoolRegistry {
     return epochFromDoc(doc)
   }
 
+  // The epoch active at the current chain tip. A pre-announced future epoch is
+  // stored (and will become current at its validFromHeight) but must never be
+  // served to clients while the tip is below it. Unknown tip = fail closed.
   async getCurrentEpoch () {
     if (!this.enabled) return null
 
-    const doc = await this.Model.findOne({}).sort({ validFromHeight: -1 })
+    let tip
+    try {
+      // Serving path: always read the live tip. A cached tip could still be
+      // below a newly active validFromHeight and make clients pay the previous
+      // pool address after a rotation.
+      tip = await this.getChainTipHeight({ force: true })
+    } catch (err) {
+      const tipErr = new Error(`Pool registry current chain tip is unknown (${err.message}). Refusing to resolve the current epoch.`)
+      tipErr.code = 'POOL_REGISTRY_TIP_UNKNOWN'
+      throw tipErr
+    }
+
+    const doc = await this.Model.findOne({
+      validFromHeight: { $lte: tip }
+    }).sort({ validFromHeight: -1 })
+
     return epochFromDoc(doc)
   }
 

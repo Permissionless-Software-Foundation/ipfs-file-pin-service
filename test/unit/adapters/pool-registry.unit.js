@@ -85,10 +85,26 @@ class FakeModel {
 function makeWallet (state) {
   return {
     async getTransactions () {
-      return state.history.slice()
+      if (state.historyError) throw new Error(state.historyError)
+      return Array.isArray(state.history) ? state.history.slice() : state.history
     },
     async getTxData (txids) {
+      if (state.txDataError) throw new Error(state.txDataError)
       return state.txs.filter(tx => txids.includes(tx.txid))
+    },
+    bchjs: {
+      Blockchain: {
+        async getBlockCount () {
+          if (state.tipError) throw new Error(state.tipError)
+          return state.tipHeight === undefined ? 1000000 : state.tipHeight
+        },
+        async getBlockHeader (blockhash) {
+          if (state.headerError) throw new Error(state.headerError)
+          const height = state.blockHeaders && state.blockHeaders[blockhash]
+          if (height === undefined) throw new Error(`block header not found: ${blockhash}`)
+          return { hash: blockhash, height }
+        }
+      }
     }
   }
 }
@@ -127,8 +143,8 @@ describe('#pool-registry-adapter', () => {
     sandbox.restore()
   })
 
-  function build ({ history = [], txs = [], config = registryConfig(), docs = [] } = {}) {
-    const state = { history, txs }
+  function build ({ history = [], txs = [], config = registryConfig(), docs = [], walletState = {} } = {}) {
+    const state = { history, txs, ...walletState }
     const Model = new FakeModel(docs)
     const uut = new PoolRegistry({ config, Model, wallet: makeWallet(state) })
     return { uut, Model, state }
@@ -182,6 +198,19 @@ describe('#pool-registry-adapter', () => {
 
   it('should reject an announcement whose first vin is not the configured controller', async () => {
     const tx = announcementTx({ txid: TXID_GENESIS, height: 100, controller: OTHER_ADDRESS })
+    const { uut } = build({ history: [{ tx_hash: TXID_GENESIS, height: 100 }], txs: [tx] })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 0)
+    assert.deepEqual(await uut.list(), [])
+    assert.isTrue(errorStub.calledWithMatch(sinon.match(/first input is not the configured controller/)))
+  })
+
+  it('should reject a controller that appears only in a later vin', async () => {
+    const tx = announcementTx({ txid: TXID_GENESIS, height: 100, controller: OTHER_ADDRESS })
+    // The controller is present, but not as the first input's prevout address.
+    tx.vin.push({ address: CONTROLLER })
     const { uut } = build({ history: [{ tx_hash: TXID_GENESIS, height: 100 }], txs: [tx] })
 
     const result = await uut.syncFromAuthority()
@@ -285,21 +314,35 @@ describe('#pool-registry-adapter', () => {
     assert.isTrue(errorStub.calledWithMatch(sinon.match(/invalid PSP1 record.*satsPerMb/)))
   })
 
-  it('should insert the seed only when Mongo is empty and supersede it on first on-chain sync', async () => {
+  it('should never leave the bootstrap seed authoritative after a successful on-chain sync', async () => {
     const config = registryConfig({
       poolRegistrySeed: { address: POOL_A, validFromHeight: 500, satsPerMb: 1000 }
     })
-    const state = { history: [], txs: [] }
-    const Model = new FakeModel()
-    const uut = new PoolRegistry({ config, Model, wallet: makeWallet(state) })
+
+    // A seed row already in Mongo must be removed by the first successful sync,
+    // even when the authority has no announcements yet. A seed must never keep
+    // validating claims forever after live sync has proven it is not the chain.
+    const seedDoc = {
+      registryTxid: 'seed',
+      poolAddress: POOL_A,
+      validFromHeight: 500,
+      satsPerMb: 1000,
+      prevRegistryTxid: ZERO_TXID,
+      height: 500,
+      isSeed: true
+    }
+    const { uut, state } = build({ config, docs: [seedDoc] })
+
+    assert.equal((await uut.list())[0].isSeed, true)
+    assert.equal((await uut.getEpochAtHeight(600)).registryTxid, 'seed')
 
     await uut.syncFromAuthority()
     let epochs = await uut.list()
-    assert.equal(epochs.length, 1)
-    assert.equal(epochs[0].registryTxid, 'seed')
-    assert.equal((await uut.getCurrentEpoch()).registryTxid, 'seed')
+    assert.deepEqual(epochs, [])
+    assert.isNull(await uut.getCurrentEpoch())
+    assert.isNull(await uut.getEpochAtHeight(600))
 
-    // The first on-chain announcement is authoritative; the seed disappears.
+    // A real on-chain announcement then becomes authoritative.
     state.history = [{ tx_hash: TXID_GENESIS, height: 900 }]
     state.txs = [announcementTx({ txid: TXID_GENESIS, height: 900, validFromHeight: 900000 })]
 
@@ -307,5 +350,204 @@ describe('#pool-registry-adapter', () => {
     epochs = await uut.list()
     assert.equal(epochs.length, 1)
     assert.equal(epochs[0].registryTxid, TXID_GENESIS)
+    assert.isFalse(epochs[0].isSeed)
+  })
+
+  it('should follow parent links across announcements mined at the same height', async () => {
+    const parent = announcementTx({
+      txid: TXID_GENESIS,
+      height: 500,
+      validFromHeight: 900000,
+      satsPerMb: 2000
+    })
+    const child = announcementTx({
+      txid: TXID_CHILD,
+      height: 500,
+      validFromHeight: 910000,
+      satsPerMb: 3000,
+      poolCashAddr: POOL_B,
+      prevRegistryTxid: TXID_GENESIS
+    })
+
+    // Both entries have the same height; the child is listed first, exactly
+    // the order that used to produce a permanent chain gap.
+    const { uut } = build({
+      history: [
+        { tx_hash: TXID_CHILD, height: 500 },
+        { tx_hash: TXID_GENESIS, height: 500 }
+      ],
+      txs: [child, parent]
+    })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 2)
+    assert.deepEqual((await uut.list()).map(epoch => epoch.registryTxid), [TXID_GENESIS, TXID_CHILD])
+  })
+
+  it('should reject an announcement whose validFromHeight is below its own block height', async () => {
+    const backdated = announcementTx({
+      txid: TXID_GENESIS,
+      height: 900,
+      validFromHeight: 899
+    })
+    const { uut } = build({ history: [{ tx_hash: TXID_GENESIS, height: 900 }], txs: [backdated] })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 0)
+    assert.deepEqual(await uut.list(), [])
+    assert.isTrue(errorStub.calledWithMatch(sinon.match(/validFromHeight.*below its own block height/)))
+  })
+
+  it('should not serve a pre-announced future epoch as current', async () => {
+    const current = announcementTx({
+      txid: TXID_GENESIS,
+      height: 100,
+      validFromHeight: 900000,
+      satsPerMb: 2000
+    })
+    const future = announcementTx({
+      txid: TXID_CHILD,
+      height: 200,
+      validFromHeight: 1000000,
+      satsPerMb: 4000,
+      poolCashAddr: POOL_B,
+      prevRegistryTxid: TXID_GENESIS
+    })
+
+    const { uut } = build({
+      history: [{ tx_hash: TXID_GENESIS, height: 100 }, { tx_hash: TXID_CHILD, height: 200 }],
+      txs: [current, future],
+      walletState: { tipHeight: 950000 }
+    })
+
+    await uut.syncFromAuthority()
+
+    assert.equal((await uut.getCurrentEpoch()).registryTxid, TXID_GENESIS)
+    assert.equal((await uut.getEpochAtHeight(999999)).registryTxid, TXID_GENESIS)
+    assert.equal((await uut.getEpochAtHeight(1000000)).registryTxid, TXID_CHILD)
+  })
+
+  it('should fail closed when the chain tip is unknown', async () => {
+    const genesis = announcementTx({ txid: TXID_GENESIS, height: 100 })
+    const { uut } = build({
+      history: [{ tx_hash: TXID_GENESIS, height: 100 }],
+      txs: [genesis],
+      walletState: { tipError: 'tip unavailable' }
+    })
+
+    try {
+      await uut.getCurrentEpoch()
+      assert.fail('Unexpected code path')
+    } catch (err) {
+      assert.include(err.message, 'chain tip is unknown')
+      assert.equal(err.code, 'POOL_REGISTRY_TIP_UNKNOWN')
+    }
+  })
+
+  it('should assert a second sync is idempotent', async () => {
+    const genesis = announcementTx({ txid: TXID_GENESIS, height: 100 })
+    const { uut } = build({
+      history: [{ tx_hash: TXID_GENESIS, height: 100 }],
+      txs: [genesis]
+    })
+
+    const first = await uut.syncFromAuthority()
+    const second = await uut.syncFromAuthority()
+
+    assert.equal(first.accepted, 1)
+    assert.equal(second.accepted, 0)
+    assert.equal((await uut.list()).length, 1)
+  })
+
+  it('should unwrap both address-history response shapes', async () => {
+    const genesis = announcementTx({ txid: TXID_GENESIS, height: 100 })
+    const child = announcementTx({
+      txid: TXID_CHILD,
+      height: 200,
+      validFromHeight: 920000,
+      prevRegistryTxid: TXID_GENESIS
+    })
+
+    const electrumx = build({
+      history: [{ tx_hash: TXID_GENESIS, height: 100 }, { tx_hash: TXID_CHILD, height: 200 }],
+      txs: [genesis, child]
+    })
+    const wrapped = build({
+      history: { transactions: [{ tx_hash: TXID_GENESIS, height: 100 }, { tx_hash: TXID_CHILD, height: 200 }] },
+      txs: [genesis, child]
+    })
+
+    assert.equal((await electrumx.uut.syncFromAuthority()).accepted, 2)
+    assert.equal((await wrapped.uut.syncFromAuthority()).accepted, 2)
+  })
+
+  it('should throw on an unrecognised history shape instead of marking the sync fresh', async () => {
+    const { uut } = build({ history: { nope: true } })
+
+    try {
+      await uut.syncFromAuthority()
+      assert.fail('Unexpected code path')
+    } catch (err) {
+      assert.include(err.message, 'unrecognised address-history response shape')
+    }
+    assert.equal(uut.lastSyncAt, 0)
+    assert.isFalse(uut.lastSyncOk)
+  })
+
+  it('should fall back to per-txid fetches when one batch rejects', async () => {
+    const genesis = announcementTx({ txid: TXID_GENESIS, height: 100 })
+    const child = announcementTx({
+      txid: TXID_CHILD,
+      height: 200,
+      validFromHeight: 920000,
+      prevRegistryTxid: TXID_GENESIS
+    })
+
+    const state = {
+      history: [{ tx_hash: TXID_GENESIS, height: 100 }, { tx_hash: TXID_CHILD, height: 200 }],
+      txs: [genesis, child],
+      batchCalls: 0
+    }
+    const wallet = {
+      async getTransactions () { return state.history.slice() },
+      async getTxData (txids) {
+        // Fail the first batch, then serve individual txid requests.
+        if (txids.length > 1) {
+          state.batchCalls++
+          throw new Error('batch rejected')
+        }
+        return state.txs.filter(tx => txids.includes(tx.txid))
+      }
+    }
+    const uut = new PoolRegistry({ config: registryConfig(), Model: new FakeModel(), wallet })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 2)
+    assert.equal(state.batchCalls, 1)
+    assert.isTrue(errorStub.calledWithMatch(sinon.match(/TX batch fetch failed/)))
+  })
+
+  it('should expose sync status and per-epoch isSeed markers', async () => {
+    const seedDoc = {
+      registryTxid: 'seed',
+      poolAddress: POOL_A,
+      validFromHeight: 500,
+      satsPerMb: 1000,
+      prevRegistryTxid: ZERO_TXID,
+      height: 500,
+      isSeed: true
+    }
+    const { uut } = build({ docs: [seedDoc] })
+
+    const epochs = await uut.list()
+    const status = uut.getStatus()
+
+    assert.isTrue(epochs[0].isSeed)
+    assert.equal(status.lastSyncAt, 0)
+    assert.isFalse(status.lastSyncOk)
+    assert.isNull(status.lastError)
   })
 })

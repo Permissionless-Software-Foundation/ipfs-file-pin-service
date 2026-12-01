@@ -170,6 +170,7 @@ describe('#config POOL_REGISTRY', () => {
   const KEYS = [
     'POOL_REGISTRY_CONTROLLER',
     'POOL_REGISTRY_SYNC_MS',
+    'POOL_REGISTRY_MAX_STALENESS_MS',
     'POOL_REGISTRY_HISTORY_FROM',
     'POOL_REGISTRY_SEED_ADDRESS',
     'POOL_REGISTRY_SEED_VALID_FROM',
@@ -200,6 +201,7 @@ describe('#config POOL_REGISTRY', () => {
     assert.isNull(config.poolRegistryController)
     assert.isFalse(config.poolRegistryEnabled)
     assert.equal(config.poolRegistrySyncMs, 300000)
+    assert.equal(config.poolRegistryMaxStalenessMs, 900000)
     assert.equal(config.poolRegistryHistoryFrom, 0)
     assert.isNull(config.poolRegistrySeed)
   })
@@ -215,7 +217,35 @@ describe('#config POOL_REGISTRY', () => {
     assert.equal(config.poolRegistryController, CONTROLLER)
     assert.isTrue(config.poolRegistryEnabled)
     assert.equal(config.poolRegistrySyncMs, 60000)
+    assert.equal(config.poolRegistryMaxStalenessMs, 180000)
     assert.equal(config.poolRegistryHistoryFrom, 800000)
+  })
+
+  it('Should reject a zero refresh interval', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = CONTROLLER
+    process.env.POOL_REGISTRY_SYNC_MS = '0'
+
+    let threw = false
+    try {
+      await importConfig('pool-registry-sync0')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'POOL_REGISTRY_SYNC_MS')
+      assert.include(err.message, 'positive')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should accept an explicit maximum staleness bound', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = CONTROLLER
+    process.env.POOL_REGISTRY_MAX_STALENESS_MS = '120000'
+
+    const config = (await importConfig('pool-registry-staleness')).default
+
+    assert.equal(config.poolRegistryMaxStalenessMs, 120000)
   })
 
   it('Should fail closed on a controller that is not a usable cashaddr', async () => {

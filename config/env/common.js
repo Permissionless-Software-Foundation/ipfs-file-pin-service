@@ -79,6 +79,19 @@ function parseNonNegativeInt (name, raw, defaultValue) {
   return value
 }
 
+// A registry refresh interval of zero would make the adapter hammer the wallet
+// and would also collapse the default staleness bound to zero. Reject it at
+// startup rather than letting the service fail open/closed unpredictably.
+function parsePositiveInt (name, raw, defaultValue) {
+  const value = parseNonNegativeInt(name, raw, defaultValue)
+
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive safe integer. Received: ${raw}`)
+  }
+
+  return value
+}
+
 // The pool-registry controller is an interim bootstrap authority. If it is set
 // but is not a usable cashaddr, refuse to start: silently falling back to the
 // static Phase-1 payout address would let an operator believe the registry is
@@ -128,6 +141,23 @@ function parsePoolRegistrySeed () {
 }
 
 const poolRegistryController = parsePoolRegistryController(process.env.POOL_REGISTRY_CONTROLLER)
+
+// How often the authority address history is refreshed. A zero interval would
+// busy-loop the wallet, so it is rejected at startup.
+const poolRegistrySyncMs = parsePositiveInt(
+  'POOL_REGISTRY_SYNC_MS',
+  process.env.POOL_REGISTRY_SYNC_MS,
+  300000
+)
+
+// Validation may use the last successful sync for at most this long. Beyond it
+// the registry is stale and claims fail closed (distinct F10 reason) until a
+// later sync succeeds. Default: three refresh intervals.
+const poolRegistryMaxStalenessMs = parsePositiveInt(
+  'POOL_REGISTRY_MAX_STALENESS_MS',
+  process.env.POOL_REGISTRY_MAX_STALENESS_MS,
+  poolRegistrySyncMs * 3
+)
 
 export default {
   // Configure TCP port.
@@ -288,11 +318,11 @@ export default {
   poolRegistryEnabled: !!poolRegistryController,
 
   // How often the authority address history is refreshed. Default: 5 minutes.
-  poolRegistrySyncMs: parseNonNegativeInt(
-    'POOL_REGISTRY_SYNC_MS',
-    process.env.POOL_REGISTRY_SYNC_MS,
-    300000
-  ),
+  poolRegistrySyncMs,
+
+  // Reject claims when the last successful sync is older than this. Default:
+  // 3 x poolRegistrySyncMs. The validation path never trusts an unbounded cache.
+  poolRegistryMaxStalenessMs,
 
   // Block-height floor when paging authority history. Default 0 (all history).
   poolRegistryHistoryFrom: parseNonNegativeInt(
