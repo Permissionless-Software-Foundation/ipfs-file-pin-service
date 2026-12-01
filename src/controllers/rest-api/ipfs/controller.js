@@ -227,8 +227,13 @@ class IpfsRESTControllerLib {
    * curl -H "Content-Type: application/json" -X GET localhost:5031/ipfs/pool-registry
    *
    * @apiSuccess {Boolean} success Always true.
+   * @apiSuccess {Number} lastSyncAt Epoch ms of the last successful sync (0 = never).
+   * @apiSuccess {Boolean} lastSyncOk Whether the most recent sync attempt succeeded.
+   * @apiSuccess {String|null} lastError Error from the most recent failed sync, if any.
+   * @apiSuccess {Number} maxStalenessMs Bound after which validation fails closed.
    * @apiSuccess {Object[]} epochs Registry epochs, oldest epoch first.
    * @apiSuccess {String} epochs[].registryTxid Announcement txid ('seed' for the bootstrap row).
+   * @apiSuccess {Boolean} epochs[].isSeed True for the synthetic bootstrap row.
    * @apiSuccess {String} epochs[].poolAddress Pool deposit address for the epoch.
    * @apiSuccess {Number} epochs[].validFromHeight Inclusive first block height.
    * @apiSuccess {Number} epochs[].satsPerMb Rate for claims in this epoch.

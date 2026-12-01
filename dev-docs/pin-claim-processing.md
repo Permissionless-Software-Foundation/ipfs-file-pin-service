@@ -19,8 +19,9 @@ There are **two BCH validation tiers**:
    historical claims stay valid after rotation.
 
 Primary implementation: `src/use-cases/ipfs.js` (`processPinClaim`, `pinCid`, `pinCidForTimerController`, `_tryToGetCid`), with the payment rules in
-`src/use-cases/bch-payment.js` and the fee schedule in
-`src/use-cases/required-sats.js`.
+`src/use-cases/bch-payment.js`. The fee schedule is the shared
+`psffpp-payments/lib/pool-registry` implementation, re-exported by
+`src/use-cases/required-sats.js` (the re-export contains no arithmetic).
 Periodic retries: `src/controllers/timer-controllers.js` (`pinCids`). See [periodic-pin-retry.md](./periodic-pin-retry.md) for a dedicated overview of the retry loop.
 
 Entry points:
@@ -37,9 +38,10 @@ Entry points:
 | `ACCEPT_BCH_PAYMENT` | `acceptBchPayment` | `false` disables claim intake entirely (default `true`). |
 | — | `maxPinSize` | Maximum file size in bytes (unchanged). |
 | `POOL_REGISTRY_CONTROLLER` | `poolRegistryController` | Interim PSP1 announcement authority (cashaddr). Unset = registry disabled. |
-| `POOL_REGISTRY_SYNC_MS` | `poolRegistrySyncMs` | Authority-history refresh interval; default `300000` (5 min). |
+| `POOL_REGISTRY_SYNC_MS` | `poolRegistrySyncMs` | Authority-history refresh interval; default `300000` (5 min). Zero is rejected at startup. |
+| `POOL_REGISTRY_MAX_STALENESS_MS` | `poolRegistryMaxStalenessMs` | Validation fails closed (F10) when the last successful sync is older than this; default `3 x POOL_REGISTRY_SYNC_MS`. |
 | `POOL_REGISTRY_HISTORY_FROM` | `poolRegistryHistoryFrom` | Block-height floor when paging authority history; default `0`. |
-| `POOL_REGISTRY_SEED_ADDRESS` / `..._VALID_FROM` / `..._SATS_PER_MB` | `poolRegistrySeed` | Optional all-or-nothing bootstrap epoch, used only while Mongo has no epochs. |
+| `POOL_REGISTRY_SEED_ADDRESS` / `..._VALID_FROM` / `..._SATS_PER_MB` | `poolRegistrySeed` | Optional all-or-nothing bootstrap epoch. It is removed by the first successful on-chain sync and never validates claims afterwards. |
 
 With the registry disabled, both `PAYOUT_ADDRESS` and `SATS_PER_MB` must be set
 for the service to accept claims or to serve a payment address. There is no
@@ -63,17 +65,23 @@ start; it never silently falls back to the static config.
 
 ## Fee schedule (`src/use-cases/required-sats.js`)
 
+The normative function lives in `psffpp-payments` (PS010 §3) so the announcer
+and pin-service share one definition. `src/use-cases/required-sats.js` is only a
+re-export:
+
 ```
 requiredSats({ fileSizeBytes, satsPerMb }) =
     max( ceil( fileSizeBytes / 1e6 * satsPerMb ),
-         ceil( 0.1 * satsPerMb ) )
+         ceil( 0.1 * satsPerMb ),
+         546 )
 ```
 
 - Files ≥ 100 KB are metered: `ceil(bytes / 1e6 * satsPerMb)`.
-- Files < 100 KB pay the floor: `ceil(0.1 * satsPerMb)`.
+- Files < 100 KB pay the 100 KB floor: `ceil(0.1 * satsPerMb)`.
+- The floor is never below the BCH dust limit (546 sats).
 - The floor is a pricing rule applied *before* the 98% tolerance.
-- The helper uses integer math (`bytes * satsPerMb / 1e6`, `satsPerMb / 10`) so a
-  file of exactly 100 KB does not ceil up to the floor + 1.
+- The helper uses integer math so a file of exactly 100 KB does not ceil up to
+  the floor + 1.
 
 ## High-Level Pin Claim Processing Workflow
 
@@ -104,13 +112,18 @@ requiredSats({ fileSizeBytes, satsPerMb }) =
   into another claim.
 - **Registry tier only** (after the cheap txid/self-payment checks and the
   propagation sleep):
-  - The claim TX must be **confirmed**. An unconfirmed claim has no block
-    height and is rejected with F3.
-  - The registry is refreshed (boot, timer, and before validation), then
-    `getEpochAtHeight(claimTxDetails.height)` resolves the latest epoch with
+  - The claim TX must be **confirmed**. Claim height comes from
+    `height`/`blockheight` when the wallet supplies it. If the response carries
+    only `blockhash` (common in captured bch-js responses), the height is
+    resolved through `bchjs.Blockchain.getBlockHeader(blockhash)` and memoised;
+    a failed lookup is a distinct F3 rejection, never a guess.
+  - The registry is refreshed with `ensureFresh({ force: false })`, then
+    `getEpochAtHeight(claimHeight)` resolves the latest epoch with
     `validFromHeight <= height`. No epoch resolves → reject (F3). The interval
     is `[H_i, H_{i+1})`; the latest epoch is unbounded, so a claim before an
-    epoch's `validFromHeight` can never resolve to that epoch.
+    epoch's `validFromHeight` can never resolve to that epoch. If the last
+    *successful* sync is older than `poolRegistryMaxStalenessMs`, the claim is
+    rejected with F10. A failed refresh does not advance the freshness clock.
   - The payment must pay that epoch's `poolAddress` at that epoch's `satsPerMb`.
     A payment to the wrong epoch address is rejected with a reason naming the
     expected pool address and claim block height.
@@ -134,7 +147,7 @@ requiredSats({ fileSizeBytes, satsPerMb }) =
 - **Entity Validation**: `PinEntity` validates and structures the pin claim,
   including `paymentKind` (`'bch-payment'` or registry `'bch-pool'`),
   `satsPaid`, `payoutAddress`, and (registry only) `registryTxid` +
-  `epochValidFromHeight`.
+  `epochValidFromHeight` + `epochSatsPerMb`.
 - **Renewal Handling**: `handleRenewal()` runs when a CID already exists:
   - Renewal is a new claim with a new payment reference. Bookkeeping stays
     TXID-keyed: superseded claim/payment txids are pushed onto `claimTxids` /
@@ -166,9 +179,11 @@ requiredSats({ fileSizeBytes, satsPerMb }) =
   - Phase 1: `required = requiredSats({ fileSizeBytes: fileSize, satsPerMb })`
     using the configured rate. **There is no price cache**: the old
     process-wide `writePrice` cache (primed at boot) is gone.
-  - Registry tier: the epoch is resolved again at the claim height and
-    `satsPerMb` comes from that epoch. Historical claims are therefore priced at
-    the rate that was active when they were made.
+  - Registry tier: the epoch facts persisted at intake (`registryTxid`,
+    `epochValidFromHeight`, `epochSatsPerMb`, `payoutAddress`) are used. The
+    retry path never re-resolves the registry, so a transient sync failure, a
+    later backdated announcement or unsetting the controller cannot re-price or
+    invalidate an already-accepted claim.
   - Pass if `satsPaid >= floor(required * 98 / 100)` (98% tolerance). No USD
     oracle, no historical price lookup, no fallback price.
   - Fail closed if `SATS_PER_MB` / `PAYOUT_ADDRESS` are unset or unusable, and
@@ -193,7 +208,9 @@ See [periodic-pin-retry.md](./periodic-pin-retry.md) for a full explanation. Sum
 
 ### 6. **Error Handling & Cleanup**
 - **Failed Downloads**: Both submit-time and timer paths record failures via `_recordDownloadFailure` so impossible CIDs age out of the hot path
-- **Invalid Claims**: If size/payment validation fails, removes the database record to prevent retry loops
+- **Invalid Claims**: A *definitive* size failure, insufficient sats or a payment
+  that pays no address removes the database record to prevent retry loops.
+  Registry/refresh/epoch/config failures keep the paid record for a later retry.
 - **Already Pinned**: Handles cases where the file is already pinned on the IPFS node
 - **In-flight Dedup**: Pin tracker prevents the same CID from being downloaded multiple times concurrently
 
@@ -210,6 +227,7 @@ See [periodic-pin-retry.md](./periodic-pin-retry.md) for a full explanation. Sum
 | F7 | Misconfiguration (`SATS_PER_MB` / `PAYOUT_ADDRESS` unset, or payments disabled) |
 | F8 | Address canonicalization failure (config address or payment output) |
 | F9 | Not applicable yet (council/PS009 registry auth is a TODO) |
+| F10 | Registry data stale: the last successful on-chain sync is older than the bounded staleness window |
 
 ## Pool registry (opt-in)
 
@@ -225,22 +243,33 @@ repo does not reimplement the codec.
   "Controller somewhere later in the vin list" is not accepted. The long-term
   council PS009 v2 approval check has a marked TODO hook in
   `_isAuthorised`; today's tier is bootstrap only.
-- **Chain rule:** `prevRegistryTxid` must equal the accepted tip's txid, or 32
-  zero bytes when there is no on-chain tip. A second child of a tip (fork) and a
-  gap in the chain are logged loudly and rejected. `validFromHeight` must be
-  monotonic.
+- **Chain rule:** candidates are indexed by `prevRegistryTxid` and walked
+  forward from the accepted tip (or 32 zero bytes when there is no on-chain
+  tip). This is deterministic even when two announcements are mined in the same
+  block, where address history alone can list the child before its parent. A tip
+  with multiple children is a fork: one deterministic child is accepted and the
+  rest are logged and rejected. Gaps are logged loudly. `validFromHeight` must
+  be monotonic, and an announcement may not set `validFromHeight` below its own
+  block height (future pre-announcements remain valid).
 - **Late sync / genesis:** the adapter pages the authority address history back
   to `POOL_REGISTRY_HISTORY_FROM`, decodes every PSP1 TX, and replays the chain
   so month-old pool addresses resolve. The payment-address API is never the
   source of truth for historical checks. Malformed records and unknown versions
   are skipped with a loud log; non-controller announcements are rejected.
 - **Seed caveat:** `POOL_REGISTRY_SEED_*` inserts one synthetic epoch
-  (`registryTxid: 'seed'`, zero prev txid) only when Mongo has no epochs. It is
-  ops bootstrap for `GET /ipfs/payment-address` before the first announce, not a
-  production source of truth. The first accepted on-chain announcement
-  supersedes (deletes) the seed and the on-chain tip becomes authoritative.
-- **Ops API:** `GET /ipfs/pool-registry` returns `{ success: true, epochs: [...] }`
-  oldest first; an unconfigured registry returns an empty list, not an error.
+  (`registryTxid: 'seed'`, zero prev txid) only while Mongo has no epochs. It is
+  a bootstrap placeholder, not a production source of truth. Any successful
+  on-chain sync (even with zero announcements) deletes the seed, after which
+  claims fail closed until a real on-chain epoch exists. A seed must never keep
+  validating claims forever.
+- **Ops API:** `GET /ipfs/pool-registry` returns
+  `{ success: true, lastSyncAt, lastSyncOk, lastError, maxStalenessMs, epochs: [...] }`
+  oldest first, with per-epoch `isSeed`. An unconfigured registry returns an
+  empty list, not an error.
+- **Out of scope:** `ACCEPT_BCH_POOL_PAYMENT` is deliberately not implemented in
+  this PR. Pool payments are gated by the opt-in registry controller, not by a
+  second payment-method flag; a future PR can add it without changing the wire
+  or DB fields.
 
 ## Pin record fields
 
@@ -252,8 +281,9 @@ Every new record carries:
 - `proofOfBurnTxid`: the payment txid (field name retained, PS010 §5.2/§7.5);
   it is not a proof of burn
 - `pobTxDetails`: the payment TX data (field name retained)
-- Registry-tier records also carry `registryTxid` (resolved epoch announcement)
-  and `epochValidFromHeight` (that epoch's inclusive start height).
+- Registry-tier records also carry `registryTxid` (resolved epoch announcement),
+  `epochValidFromHeight` (that epoch's inclusive start height) and
+  `epochSatsPerMb` (the rate used at intake, so retries never re-price).
 
 `tokensBurned` is not written for new records; the field is retained on the
 schema so old documents still load.
