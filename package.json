@@ -53,7 +53,7 @@
     "passport-local": "1.0.0",
     "psf-multisig-approval": "2.2.0",
     "psffpp": "1.4.1",
-    "psffpp-payments": "github:Permissionless-Software-Foundation/psffpp-payments#a0fba0b3551e07aabd8ad2557ae9b6890dda9f8c",
+    "psffpp-payments": "github:Permissionless-Software-Foundation/psffpp-payments#ceffc46707fd0c2d9f8bf78a8f956858bfc8ee16",
     "public-ip": "6.0.1",
     "winston": "3.3.3",
     "winston-daily-rotate-file": "4.5.0"
