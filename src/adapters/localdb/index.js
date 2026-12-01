@@ -7,6 +7,7 @@ import Users from './models/users.js'
 import Pins from './models/pins.js'
 import LocalPins from './models/local-pins.js'
 import Usage from './models/usage.js'
+import PoolRegistry from './models/pool-registry.js'
 
 class LocalDB {
   constructor () {
@@ -15,6 +16,7 @@ class LocalDB {
     this.Pins = Pins
     this.LocalPins = LocalPins
     this.Usage = Usage
+    this.PoolRegistry = PoolRegistry
   }
 }
 
