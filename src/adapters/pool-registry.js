@@ -149,6 +149,7 @@ class PoolRegistry {
     this.ensureFresh = this.ensureFresh.bind(this)
     this.getEpochAtHeight = this.getEpochAtHeight.bind(this)
     this.getCurrentEpoch = this.getCurrentEpoch.bind(this)
+    this._onChainEpochAtOrBelow = this._onChainEpochAtOrBelow.bind(this)
     this.getBlockHeight = this.getBlockHeight.bind(this)
     this.getChainTipHeight = this.getChainTipHeight.bind(this)
     this.getFreshness = this.getFreshness.bind(this)
@@ -597,6 +598,18 @@ class PoolRegistry {
     }
   }
 
+  // Latest non-seed epoch at or below a height. Used only to defend against a
+  // seed row surviving next to real on-chain epochs (for example after a
+  // partial migration): once any on-chain epoch exists, a seed must never win.
+  async _onChainEpochAtOrBelow (height) {
+    const epochs = await this._loadEpochs()
+    let found = null
+    for (const epoch of epochs) {
+      if (!epoch.isSeed && epoch.validFromHeight <= height) found = epoch
+    }
+    return found
+  }
+
   // Resolve the latest epoch whose validFromHeight is <= the claim height.
   // The epoch interval is [H_i, H_{i+1}); the latest epoch is unbounded.
   async getEpochAtHeight (height) {
@@ -606,8 +619,16 @@ class PoolRegistry {
     const doc = await this.Model.findOne({
       validFromHeight: { $lte: height }
     }).sort({ validFromHeight: -1 })
+    const epoch = epochFromDoc(doc)
 
-    return epochFromDoc(doc)
+    if (epoch && epoch.isSeed) {
+      const epochs = await this._loadEpochs()
+      if (epochs.some(item => !item.isSeed)) {
+        return this._onChainEpochAtOrBelow(height)
+      }
+    }
+
+    return epoch
   }
 
   // The epoch active at the current chain tip. A pre-announced future epoch is
@@ -631,8 +652,16 @@ class PoolRegistry {
     const doc = await this.Model.findOne({
       validFromHeight: { $lte: tip }
     }).sort({ validFromHeight: -1 })
+    const epoch = epochFromDoc(doc)
 
-    return epochFromDoc(doc)
+    if (epoch && epoch.isSeed) {
+      const epochs = await this._loadEpochs()
+      if (epochs.some(item => !item.isSeed)) {
+        return this._onChainEpochAtOrBelow(tip)
+      }
+    }
+
+    return epoch
   }
 
   async list () {

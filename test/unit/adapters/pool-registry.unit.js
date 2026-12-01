@@ -353,6 +353,36 @@ describe('#pool-registry-adapter', () => {
     assert.isFalse(epochs[0].isSeed)
   })
 
+  it('should never resolve a seed row when on-chain epochs already exist', async () => {
+    const seedDoc = {
+      registryTxid: 'seed',
+      poolAddress: POOL_B,
+      validFromHeight: 950000,
+      satsPerMb: 9999,
+      prevRegistryTxid: ZERO_TXID,
+      height: 950000,
+      isSeed: true
+    }
+    const genesisDoc = {
+      registryTxid: TXID_GENESIS,
+      poolAddress: POOL_A,
+      validFromHeight: 900000,
+      satsPerMb: 2000,
+      prevRegistryTxid: ZERO_TXID,
+      height: 100,
+      isSeed: false
+    }
+    const { uut } = build({
+      docs: [seedDoc, genesisDoc],
+      walletState: { tipHeight: 960000 }
+    })
+
+    // FindOne by height would return the seed (950000); it must be ignored
+    // because a real on-chain epoch exists.
+    assert.equal((await uut.getEpochAtHeight(960000)).registryTxid, TXID_GENESIS)
+    assert.equal((await uut.getCurrentEpoch()).registryTxid, TXID_GENESIS)
+  })
+
   it('should follow parent links across announcements mined at the same height', async () => {
     const parent = announcementTx({
       txid: TXID_GENESIS,
