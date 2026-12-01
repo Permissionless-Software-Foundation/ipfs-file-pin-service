@@ -143,6 +143,7 @@ class IpfsUseCases {
     this._recordDownloadFailure = this._recordDownloadFailure.bind(this)
     this.validateSizeAndPayment = this.validateSizeAndPayment.bind(this)
     this.getPaymentAddress = this.getPaymentAddress.bind(this)
+    this.getPoolRegistry = this.getPoolRegistry.bind(this)
     this._getCid = this._getCid.bind(this)
     this._getCidWithTimeout = this._getCidWithTimeout.bind(this)
     this.trackPin = this.trackPin.bind(this)
@@ -172,18 +173,131 @@ class IpfsUseCases {
     // this.promiseQueueSize = 0
   }
 
+  // Is the opt-in pool registry the source of truth for payment details?
+  _registryEnabled () {
+    return !!this.config.poolRegistryController
+  }
+
+  // The claim's confirmed block height, or null when the TX is unconfirmed.
+  // bch-js reports `height` in some backends and `blockheight` in others.
+  _claimHeight (txDetails) {
+    const height = Number(txDetails && (txDetails.height ?? txDetails.blockheight))
+    return Number.isSafeInteger(height) && height > 0 ? height : null
+  }
+
+  _claimIsConfirmed (txDetails) {
+    const confirmations = Number(txDetails && txDetails.confirmations)
+    if (Number.isFinite(confirmations)) return confirmations > 0
+
+    return this._claimHeight(txDetails) !== null
+  }
+
+  // Resolve the registry epoch active at the claim's confirmed height. The
+  // registry is refreshed first (late-sync / historical claims). Returns
+  // { epoch } on success or { error } with a stable reason code.
+  async _resolveRegistryEpoch (claimTxDetails) {
+    const registry = this.adapters.poolRegistry
+
+    if (!registry ||
+      typeof registry.ensureFresh !== 'function' ||
+      typeof registry.getEpochAtHeight !== 'function') {
+      return {
+        error: 'F7: POOL_REGISTRY_CONTROLLER is configured but the pool registry adapter is unavailable. Rejecting pin claim (fail closed).'
+      }
+    }
+
+    try {
+      await registry.ensureFresh()
+    } catch (err) {
+      console.error('Pool registry refresh failed: ', err)
+      return {
+        error: `F4: Pool registry could not be refreshed (${err.message}). Rejecting pin claim (fail closed).`
+      }
+    }
+
+    const height = this._claimHeight(claimTxDetails)
+    if (height === null) {
+      return {
+        error: 'F3: Claim TX has no confirmed block height. Pool-registry BCH claims require a confirmed claim height.'
+      }
+    }
+
+    let epoch
+    try {
+      epoch = await registry.getEpochAtHeight(height)
+    } catch (err) {
+      console.error('Pool registry epoch lookup failed: ', err)
+      return {
+        error: `F3: Pool registry epoch lookup failed at claim height ${height} (${err.message}). Rejecting pin claim (fail closed).`
+      }
+    }
+
+    if (!epoch) {
+      return {
+        error: `F3: No pool-registry epoch is active at claim block height ${height}. Rejecting pin claim.`
+      }
+    }
+
+    return { height, epoch }
+  }
+
   // Return the BCH payment details a client needs to pay for a pin:
   // { address, satsPerMb } (PS010 §6, step 1).
   //
-  // Phase 1 has no registry, so there is no validFromHeight and no
-  // registryTxid. This fails closed (HTTP 503) if the payout address or the
-  // satsPerMb rate is unset, or if the configured address cannot be
-  // canonicalized. It never guesses an address or a rate.
-  getPaymentAddress () {
+  // Without a registry this is the Phase-1 static config and there is no
+  // validFromHeight / registryTxid. With a registry, the current epoch is the
+  // source of truth. Both paths fail closed (HTTP 503) rather than guessing an
+  // address or a rate.
+  async getPaymentAddress () {
     if (this.config.acceptBchPayment === false) {
       const err = new Error('BCH payments are disabled (ACCEPT_BCH_PAYMENT=false).')
       err.status = 503
       throw err
+    }
+
+    if (this._registryEnabled()) {
+      const registry = this.adapters.poolRegistry
+      if (!registry || typeof registry.getCurrentEpoch !== 'function') {
+        const err = new Error('POOL_REGISTRY_CONTROLLER is configured but the pool registry adapter is unavailable. Refusing to serve a payment address.')
+        err.status = 503
+        throw err
+      }
+
+      try {
+        await registry.ensureFresh()
+      } catch (err) {
+        const syncErr = new Error(`Pool registry could not be refreshed (${err.message}). Refusing to serve a payment address.`)
+        syncErr.status = 503
+        throw syncErr
+      }
+
+      const epoch = await registry.getCurrentEpoch()
+      if (!epoch) {
+        const err = new Error('The pool registry has no epoch yet. Refusing to serve a payment address.')
+        err.status = 503
+        throw err
+      }
+
+      if (typeof epoch.satsPerMb !== 'number' || !Number.isFinite(epoch.satsPerMb) || epoch.satsPerMb <= 0) {
+        const err = new Error('The current pool-registry epoch has no usable satsPerMb. Refusing to serve a payment address.')
+        err.status = 503
+        throw err
+      }
+
+      try {
+        normalizeAddress(epoch.poolAddress)
+      } catch (err) {
+        const configErr = new Error(`The current pool-registry pool address is not usable (${err.message}). Refusing to serve a payment address.`)
+        configErr.status = 503
+        throw configErr
+      }
+
+      return {
+        address: epoch.poolAddress,
+        satsPerMb: epoch.satsPerMb,
+        validFromHeight: epoch.validFromHeight,
+        registryTxid: epoch.registryTxid
+      }
     }
 
     const address = this.config.payoutAddress
@@ -238,6 +352,24 @@ class IpfsUseCases {
     return field2.toLowerCase()
   }
 
+  // Ops endpoint: the full append-only registry, oldest epoch first. An
+  // unconfigured registry is not an error; it simply has no epochs.
+  async getPoolRegistry () {
+    if (!this._registryEnabled()) return { success: true, epochs: [] }
+
+    const registry = this.adapters.poolRegistry
+    if (!registry || typeof registry.list !== 'function') {
+      const err = new Error('POOL_REGISTRY_CONTROLLER is configured but the pool registry adapter is unavailable.')
+      err.status = 503
+      throw err
+    }
+
+    await registry.ensureFresh()
+    const epochs = await registry.list()
+
+    return { success: true, epochs }
+  }
+
   // Process a new pin claim by adding it to the database.
   // This function is called by the REST API /ipfs/pin-claim controller.
   //
@@ -259,8 +391,9 @@ class IpfsUseCases {
 
       // Fail closed if the BCH payment path is not configured. There is no
       // fallback address and no fallback rate (PS010 §7.3 F1/F7).
-      const payoutAddress = this.config.payoutAddress
-      const satsPerMb = this.config.satsPerMb
+      const registryEnabled = this._registryEnabled()
+      const staticPayoutAddress = this.config.payoutAddress
+      const staticSatsPerMb = this.config.satsPerMb
 
       if (this.config.acceptBchPayment === false) {
         return {
@@ -268,16 +401,21 @@ class IpfsUseCases {
           details: 'BCH payments are disabled (ACCEPT_BCH_PAYMENT=false). Rejecting pin claim.'
         }
       }
-      if (!payoutAddress || typeof payoutAddress !== 'string') {
-        return {
-          success: false,
-          details: 'F7: PAYOUT_ADDRESS is not configured. Rejecting pin claim (fail closed).'
+
+      // The registry supplies the address and rate when enabled. Phase 1 keeps
+      // the exact static-config checks below.
+      if (!registryEnabled) {
+        if (!staticPayoutAddress || typeof staticPayoutAddress !== 'string') {
+          return {
+            success: false,
+            details: 'F7: PAYOUT_ADDRESS is not configured. Rejecting pin claim (fail closed).'
+          }
         }
-      }
-      if (typeof satsPerMb !== 'number' || !Number.isFinite(satsPerMb) || satsPerMb <= 0) {
-        return {
-          success: false,
-          details: 'F7: SATS_PER_MB is not configured. Rejecting pin claim (fail closed).'
+        if (typeof staticSatsPerMb !== 'number' || !Number.isFinite(staticSatsPerMb) || staticSatsPerMb <= 0) {
+          return {
+            success: false,
+            details: 'F7: SATS_PER_MB is not configured. Rejecting pin claim (fail closed).'
+          }
         }
       }
 
@@ -349,9 +487,51 @@ class IpfsUseCases {
         }
       }
 
+      // Registry tier: resolve the epoch that was active at the claim's
+      // confirmed block height. Historical claims stay valid after rotation
+      // because the epoch is chosen by height, not by the current config.
+      let payoutAddress = staticPayoutAddress
+      let satsPerMb = staticSatsPerMb
+      let paymentKind = 'bch-payment'
+      let registryTxid
+      let epochValidFromHeight
+      let registryEpoch = null
+      let claimHeight = null
+
+      if (registryEnabled) {
+        if (!this._claimIsConfirmed(claimTxDetails)) {
+          return {
+            success: false,
+            details: `F3: Claim TX ${claimTxid} is not confirmed. Pool-registry BCH claims require a confirmed claim height. Rejecting pin claim.`
+          }
+        }
+
+        const resolution = await this._resolveRegistryEpoch(claimTxDetails)
+        if (resolution.error) {
+          return { success: false, details: resolution.error }
+        }
+
+        registryEpoch = resolution.epoch
+        claimHeight = resolution.height
+        payoutAddress = registryEpoch.poolAddress
+        satsPerMb = registryEpoch.satsPerMb
+        paymentKind = 'bch-pool'
+        registryTxid = registryEpoch.registryTxid
+        epochValidFromHeight = registryEpoch.validFromHeight
+
+        if (!payoutAddress || typeof payoutAddress !== 'string' ||
+          typeof satsPerMb !== 'number' || !Number.isFinite(satsPerMb) || satsPerMb <= 0) {
+          return {
+            success: false,
+            details: `F7: Pool-registry epoch ${registryTxid} at claim height ${claimHeight} has no usable address or rate. Rejecting pin claim (fail closed).`
+          }
+        }
+      }
+
       // Sum the satoshis paid to the payout address. Multiple outputs count;
       // change and other outputs never count (PS010 §7, step 2). Unconfirmed
-      // payment TXs are accepted (PS010 decision 9b): we never look at height.
+      // payment TXs are accepted in Phase 1 (PS010 decision 9b); the registry
+      // tier requires the claim to be confirmed, checked above.
       let payment
       try {
         payment = sumSatsToPayout({ txDetails: paymentTxDetails, payoutAddress })
@@ -367,6 +547,12 @@ class IpfsUseCases {
       // F2/F6: the presented TX must pay the validating address. If it pays
       // nothing to the payout address there is no point downloading the file.
       if (payment.satsPaid <= 0) {
+        if (registryEpoch) {
+          return {
+            success: false,
+            details: `F3: Payment TX ${paymentTxid} pays none of the pool address ${payoutAddress} (epoch ${registryTxid}, valid from height ${epochValidFromHeight}) active at claim block height ${claimHeight}. Rejecting pin claim.`
+          }
+        }
         return {
           success: false,
           details: `F2/F6: Payment TX ${paymentTxid} has no output paying the configured payout address (${payment.normalizedPayout}).`
@@ -382,9 +568,11 @@ class IpfsUseCases {
         claimTxid,
         pobTxDetails: paymentTxDetails,
         claimTxDetails,
-        paymentKind: 'bch-payment',
+        paymentKind,
         satsPaid: payment.satsPaid,
         payoutAddress,
+        registryTxid,
+        epochValidFromHeight,
         address
       })
 
@@ -392,7 +580,7 @@ class IpfsUseCases {
 
       // Update dbModel if it exists and update renewal data if applicable.
       await this.handleRenewal(
-        { ...inObj, satsPaid: payment.satsPaid, payoutAddress },
+        { ...inObj, satsPaid: payment.satsPaid, payoutAddress, paymentKind, registryTxid, epochValidFromHeight },
         claimTxDetails,
         paymentTxDetails
       )
@@ -433,9 +621,13 @@ class IpfsUseCases {
           if (!dbModel.pobTxids.includes(priorPaymentTxid)) dbModel.pobTxids.push(priorPaymentTxid)
         }
         dbModel.proofOfBurnTxid = paymentTxid
-        dbModel.paymentKind = 'bch-payment'
+        dbModel.paymentKind = paymentKind
         dbModel.satsPaid = payment.satsPaid
         dbModel.payoutAddress = payoutAddress
+        if (registryTxid) dbModel.registryTxid = registryTxid
+        if (epochValidFromHeight !== undefined && epochValidFromHeight !== null) {
+          dbModel.epochValidFromHeight = epochValidFromHeight
+        }
         await dbModel.save()
       } else {
         // Create the database model for this pin claim.
@@ -522,9 +714,13 @@ class IpfsUseCases {
       dbModel.address = address
 
       // Update the BCH payment data recorded for this claim.
-      dbModel.paymentKind = 'bch-payment'
+      dbModel.paymentKind = pinData.paymentKind || 'bch-payment'
       if (typeof pinData.satsPaid === 'number') dbModel.satsPaid = pinData.satsPaid
       if (pinData.payoutAddress) dbModel.payoutAddress = pinData.payoutAddress
+      if (pinData.registryTxid) dbModel.registryTxid = pinData.registryTxid
+      if (pinData.epochValidFromHeight !== undefined && pinData.epochValidFromHeight !== null) {
+        dbModel.epochValidFromHeight = pinData.epochValidFromHeight
+      }
 
       const result = await dbModel.save()
       console.log('handleRenewal() result: ', result)
@@ -1076,7 +1272,7 @@ class IpfsUseCases {
   // any unexpected condition fails closed.
   async validateSizeAndPayment (inObj = {}) {
     try {
-      const { fileSize, satsPaid } = inObj
+      const { fileSize, satsPaid, claimTxDetails } = inObj
 
       // Return false if the file is larger than the configured max size.
       const fileSizeIsValid = fileSize < this.config.maxPinSize
@@ -1085,13 +1281,28 @@ class IpfsUseCases {
         return false
       }
 
-      // There is no process-wide price cache: the rate is the configured
-      // SATS_PER_MB for every claim (PS010 §3, §6).
+      // Phase 1 uses the static configured rate. The registry tier resolves the
+      // epoch at the claim height, so a historical claim is still priced at the
+      // rate that was active when it was made (not today's rate).
+      let satsPerMb = this.config.satsPerMb
+      let payoutAddress = this.config.payoutAddress
+
+      if (this._registryEnabled()) {
+        const resolution = await this._resolveRegistryEpoch(claimTxDetails)
+        if (resolution.error) {
+          console.error(`Pin claim rejected: ${resolution.error}`)
+          return false
+        }
+
+        satsPerMb = resolution.epoch.satsPerMb
+        payoutAddress = resolution.epoch.poolAddress
+      }
+
       const paymentCheck = validatePayment({
         satsPaid,
         fileSizeBytes: fileSize,
-        satsPerMb: this.config.satsPerMb,
-        payoutAddress: this.config.payoutAddress,
+        satsPerMb,
+        payoutAddress,
         acceptBchPayment: this.config.acceptBchPayment
       })
 

@@ -37,6 +37,7 @@ class IpfsRESTControllerLib {
     this.connect = this.connect.bind(this)
     this.pinClaim = this.pinClaim.bind(this)
     this.getPaymentAddress = this.getPaymentAddress.bind(this)
+    this.getPoolRegistry = this.getPoolRegistry.bind(this)
     this.pinStatus = this.pinStatus.bind(this)
     this.downloadFile = this.downloadFile.bind(this)
     this.getThisNode = this.getThisNode.bind(this)
@@ -177,15 +178,20 @@ class IpfsRESTControllerLib {
    *
    * @apiDescription Returns the payout address and the sats-per-MB rate that a
    * client must pay before submitting a Pin Claim (PS010 v2.0.0 §6, step 1).
-   * Phase 1 has no pool registry, so there is no validFromHeight and no
-   * registryTxid. This endpoint fails closed (HTTP 503) if the payout address or
-   * the rate is unset; it never returns a guessed address or rate.
+   *
+   * When the opt-in pool registry is configured, the values come from the
+   * current registry epoch and also include validFromHeight and registryTxid.
+   * Without a registry this is the Phase-1 static config and returns only
+   * address and satsPerMb. Both paths fail closed (HTTP 503) instead of
+   * guessing an address or rate.
    *
    * @apiExample Example usage:
    * curl -H "Content-Type: application/json" -X GET localhost:5031/ipfs/payment-address
    *
    * @apiSuccess {String} address BCH address to pay.
    * @apiSuccess {Number} satsPerMb Price in satoshis per MB per year.
+   * @apiSuccess {Number} [validFromHeight] First block height of the epoch (registry only).
+   * @apiSuccess {String} [registryTxid] Announcement txid of the epoch (registry only).
    *
    * @apiSuccessExample {json} Success-Response:
    *     HTTP/1.1 200 OK
@@ -194,15 +200,55 @@ class IpfsRESTControllerLib {
    *       "satsPerMb": 2000
    *     }
    *
-   * @apiError ServiceUnavailable Payout address or satsPerMb is not configured.
+   * @apiError ServiceUnavailable The payout address, rate or registry epoch is not usable.
    */
   async getPaymentAddress (ctx) {
     try {
-      const paymentAddress = this.useCases.ipfs.getPaymentAddress()
+      const paymentAddress = await this.useCases.ipfs.getPaymentAddress()
 
       ctx.body = paymentAddress
     } catch (err) {
       wlogger.error('Error in ipfs/controller.js/getPaymentAddress():', err)
+      this.handleError(ctx, err)
+    }
+  }
+
+  /**
+   * @api {get} /ipfs/pool-registry Get the append-only pool-registry epochs
+   * @apiPermission public
+   * @apiName GetPoolRegistry
+   * @apiGroup REST IPFS
+   *
+   * @apiDescription Ops endpoint returning the accepted PSP1 announcement
+   * epochs, oldest first. When the registry is not configured this returns an
+   * empty list, not an error.
+   *
+   * @apiExample Example usage:
+   * curl -H "Content-Type: application/json" -X GET localhost:5031/ipfs/pool-registry
+   *
+   * @apiSuccess {Boolean} success Always true.
+   * @apiSuccess {Object[]} epochs Registry epochs, oldest epoch first.
+   * @apiSuccess {String} epochs[].registryTxid Announcement txid ('seed' for the bootstrap row).
+   * @apiSuccess {String} epochs[].poolAddress Pool deposit address for the epoch.
+   * @apiSuccess {Number} epochs[].validFromHeight Inclusive first block height.
+   * @apiSuccess {Number} epochs[].satsPerMb Rate for claims in this epoch.
+   * @apiSuccess {String} epochs[].prevRegistryTxid Previous announcement txid.
+   * @apiSuccess {Number} epochs[].height Announcement block height.
+   *
+   * @apiSuccessExample {json} Success-Response:
+   *     HTTP/1.1 200 OK
+   *     {
+   *       "success": true,
+   *       "epochs": []
+   *     }
+   */
+  async getPoolRegistry (ctx) {
+    try {
+      const registry = await this.useCases.ipfs.getPoolRegistry()
+
+      ctx.body = registry
+    } catch (err) {
+      wlogger.error('Error in ipfs/controller.js/getPoolRegistry():', err)
       this.handleError(ctx, err)
     }
   }

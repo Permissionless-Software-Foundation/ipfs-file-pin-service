@@ -22,6 +22,11 @@ const Pin = new mongoose.Schema({
   paymentKind: { type: String, default: 'bch-payment' },
   satsPaid: { type: Number, default: 0 }, // Satoshis paid to payoutAddress
   payoutAddress: { type: String }, // Payout address the payment was validated against
+  // Registry-tier provenance (PS010 deliverable #4). Optional: Phase-1 records
+  // leave these unset. `epochValidFromHeight` is the claim-height-resolved
+  // epoch's inclusive start height.
+  registryTxid: { type: String },
+  epochValidFromHeight: { type: Number },
   // Legacy PSF-token field: retained so old documents still load. New records
   // never write it (PS010 §8.2).
   tokensBurned: { type: Number },
