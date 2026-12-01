@@ -13,7 +13,7 @@ import sinon from 'sinon'
 // Local libraries
 import IpfsUseCases from '../../../src/use-cases/ipfs.js'
 import adapters from '../mocks/adapters/index.js'
-import { PAYOUT_ADDRESS, OTHER_ADDRESS } from '../mocks/use-cases/ipfs-mock.js'
+import { PAYOUT_ADDRESS, OTHER_ADDRESS, makeClaimTxDetails } from '../mocks/use-cases/ipfs-mock.js'
 import config from '../../../config/index.js'
 
 const CONTROLLER = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
@@ -63,16 +63,14 @@ function pay (address, sats) {
   return { address, value: sats / 100000000 }
 }
 
-// Claim TX shape is irrelevant to the registry tier; only its confirmed height
-// is used. Keep a real OP_RETURN so the fixture resembles a Pin Claim.
-function makeClaimTxDetails ({ paymentTxid, claimTxid, claimHeight, confirmations }) {
-  return {
-    txid: claimTxid,
-    vin: [],
-    vout: [{ value: 0, n: 0, scriptPubKey: { hex: '6a0400510000' } }],
-    blockheight: claimHeight,
-    confirmations
-  }
+// Claim TX fixture: a real PS010 claim OP_RETURN whose field 2 names the
+// payment txid (so the P2 claim-txid binding passes), pinned to the confirmed
+// height the registry tier resolves against.
+function makeClaimTx ({ paymentTxid, claimTxid = CLAIM_TXID, claimHeight, confirmations }) {
+  const claim = makeClaimTxDetails({ paymentTxid, claimTxid })
+  claim.blockheight = claimHeight
+  claim.confirmations = confirmations
+  return claim
 }
 
 describe('#pool-registry-validation', () => {
@@ -106,7 +104,7 @@ describe('#pool-registry-validation', () => {
   })
 
   function stubClaim ({ payment, claimHeight = 915000, confirmations = 3, claimTxid = CLAIM_TXID }) {
-    const claim = makeClaimTxDetails({ paymentTxid: payment.txid, claimTxid, claimHeight, confirmations })
+    const claim = makeClaimTx({ paymentTxid: payment.txid, claimTxid, claimHeight, confirmations })
 
     sandbox.stub(uut.wallet.bchjs.Util, 'sleep').resolves()
     sandbox.stub(uut.wallet, 'getTxData')
@@ -259,7 +257,7 @@ describe('#pool-registry-validation', () => {
 
   it('should price historical claims at the epoch rate with the 98% tolerance boundary', async () => {
     uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)])
-    const claim = makeClaimTxDetails({ paymentTxid: PAYMENT_TXID, claimTxid: CLAIM_TXID, claimHeight: 915000, confirmations: 3 })
+    const claim = makeClaimTx({ paymentTxid: PAYMENT_TXID, claimTxid: CLAIM_TXID, claimHeight: 915000, confirmations: 3 })
 
     // 1,000,000 bytes at 2000 sats/MB requires 2000 sats; 98% floor = 1960.
     const accepted = await uut.validateSizeAndPayment({ fileSize: 1000000, satsPaid: 1960, claimTxDetails: claim })
