@@ -27,6 +27,9 @@ const Pin = new mongoose.Schema({
   // epoch's inclusive start height.
   registryTxid: { type: String },
   epochValidFromHeight: { type: Number },
+  // The epoch rate in force when this claim was accepted. Persisted so the
+  // retry path never re-resolves the registry or re-prices the claim.
+  epochSatsPerMb: { type: Number },
   // Legacy PSF-token field: retained so old documents still load. New records
   // never write it (PS010 §8.2).
   tokensBurned: { type: Number },

@@ -13,7 +13,7 @@ import sinon from 'sinon'
 // Local libraries
 import IpfsUseCases from '../../../src/use-cases/ipfs.js'
 import adapters from '../mocks/adapters/index.js'
-import { PAYOUT_ADDRESS, OTHER_ADDRESS, makeClaimTxDetails } from '../mocks/use-cases/ipfs-mock.js'
+import mockData, { PAYOUT_ADDRESS, OTHER_ADDRESS, makeClaimTxDetails } from '../mocks/use-cases/ipfs-mock.js'
 import config from '../../../config/index.js'
 
 const CONTROLLER = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
@@ -29,10 +29,17 @@ function epoch (registryTxid, poolAddress, validFromHeight, satsPerMb) {
 }
 
 // Resolve exactly like the Mongo adapter: latest validFromHeight <= height.
-function makeRegistry (epochs) {
+// The registry mock exposes the same freshness metadata the real adapter does.
+function makeRegistry (epochs, opts = {}) {
   const sorted = epochs.slice().sort((a, b) => a.validFromHeight - b.validFromHeight)
-  return {
-    ensureFresh: async () => false,
+  const tipHeight = opts.tipHeight === undefined ? 1000000 : opts.tipHeight
+  const registry = {
+    enabled: opts.enabled === undefined ? true : opts.enabled,
+    lastSyncAt: opts.lastSyncAt === undefined ? Date.now() : opts.lastSyncAt,
+    lastSyncOk: true,
+    lastError: null,
+    maxStalenessMs: opts.maxStalenessMs || 900000,
+    ensureFresh: opts.ensureFresh || (async () => false),
     getEpochAtHeight: async (height) => {
       let found = null
       for (const item of sorted) {
@@ -40,9 +47,33 @@ function makeRegistry (epochs) {
       }
       return found
     },
-    getCurrentEpoch: async () => sorted[sorted.length - 1] || null,
+    getCurrentEpoch: async () => {
+      let found = null
+      for (const item of sorted) {
+        if (item.validFromHeight <= tipHeight) found = item
+      }
+      return found
+    },
     list: async () => sorted
   }
+
+  registry.getFreshness = () => ({
+    lastSyncAt: registry.lastSyncAt,
+    lastSyncOk: registry.lastSyncOk,
+    lastError: registry.lastError,
+    maxStalenessMs: registry.maxStalenessMs,
+    stale: !registry.lastSyncAt || (Date.now() - registry.lastSyncAt) > registry.maxStalenessMs
+  })
+  registry.getStatus = () => ({
+    lastSyncAt: registry.lastSyncAt,
+    lastSyncOk: registry.lastSyncOk,
+    lastError: registry.lastError,
+    maxStalenessMs: registry.maxStalenessMs
+  })
+
+  if (opts.getBlockHeight) registry.getBlockHeight = opts.getBlockHeight
+
+  return registry
 }
 
 // Payment TX values are in BCH, as bch-js reports them.
@@ -101,6 +132,9 @@ describe('#pool-registry-validation', () => {
   afterEach(() => {
     sandbox.restore()
     Object.assign(config, originalConfig)
+    // The adapters mock is a shared singleton; never leak a registry into the
+    // next test.
+    delete uut.adapters.poolRegistry
   })
 
   function stubClaim ({ payment, claimHeight = 915000, confirmations = 3, claimTxid = CLAIM_TXID }) {
@@ -150,9 +184,26 @@ describe('#pool-registry-validation', () => {
     })
   })
 
+  it('should serve the epoch active at the chain tip, not a pre-announced future epoch', async () => {
+    uut.adapters.poolRegistry = makeRegistry([
+      epoch(TXID_E0, POOL_A, 900000, 2000),
+      epoch(TXID_E1, POOL_B, 1000000, 4000)
+    ], { tipHeight: 950000 })
+
+    const result = await uut.getPaymentAddress()
+
+    assert.deepEqual(result, {
+      address: POOL_A,
+      satsPerMb: 2000,
+      validFromHeight: 900000,
+      registryTxid: TXID_E0
+    })
+  })
+
   it('should return an empty pool-registry list when the registry is unset', async () => {
     uut.config.poolRegistryController = null
     uut.config.poolRegistryEnabled = false
+    delete uut.adapters.poolRegistry
 
     const result = await uut.getPoolRegistry()
 
@@ -256,12 +307,21 @@ describe('#pool-registry-validation', () => {
   })
 
   it('should price historical claims at the epoch rate with the 98% tolerance boundary', async () => {
-    uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)])
+    // The epoch rate (4000) deliberately differs from config.satsPerMb (2000),
+    // so a validator that ignores epoch.satsPerMb cannot pass this test.
+    uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 4000)])
     const claim = makeClaimTx({ paymentTxid: PAYMENT_TXID, claimTxid: CLAIM_TXID, claimHeight: 915000, confirmations: 3 })
+    const intakeFacts = {
+      paymentKind: 'bch-pool',
+      registryTxid: TXID_E0,
+      epochValidFromHeight: 900000,
+      epochSatsPerMb: 4000,
+      payoutAddress: POOL_A
+    }
 
-    // 1,000,000 bytes at 2000 sats/MB requires 2000 sats; 98% floor = 1960.
-    const accepted = await uut.validateSizeAndPayment({ fileSize: 1000000, satsPaid: 1960, claimTxDetails: claim })
-    const rejected = await uut.validateSizeAndPayment({ fileSize: 1000000, satsPaid: 1959, claimTxDetails: claim })
+    // 1,000,000 bytes at 4000 sats/MB requires 4000 sats; 98% floor = 3920.
+    const accepted = await uut.validateSizeAndPayment({ ...intakeFacts, fileSize: 1000000, satsPaid: 3920, claimTxDetails: claim })
+    const rejected = await uut.validateSizeAndPayment({ ...intakeFacts, fileSize: 1000000, satsPaid: 3919, claimTxDetails: claim })
 
     assert.isTrue(accepted)
     assert.isFalse(rejected)
@@ -277,5 +337,173 @@ describe('#pool-registry-validation', () => {
     assert.equal(result.success, false)
     assert.include(result.details, 'F7')
     assert.include(result.details, 'registry adapter is unavailable')
+  })
+
+  it('should resolve a blockhash-only captured claim through the block-header API', async () => {
+    // Unmodified real capture: it carries blockhash + confirmations, no
+    // blockheight. This is the fixture that used to be rejected as F3.
+    const claim = mockData.claimValidTxDetails01
+    assert.notProperty(claim, 'blockheight')
+
+    uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)])
+    const getBlockHeader = sandbox.stub(uut.wallet.bchjs.Blockchain, 'getBlockHeader')
+      .withArgs(claim.blockhash)
+      .resolves({ height: 915000 })
+
+    assert.equal(await uut._claimHeight(claim), 915000)
+    // Memoised: a second resolution of the same blockhash does not call again.
+    assert.equal(await uut._claimHeight(claim), 915000)
+    assert.isTrue(getBlockHeader.calledOnce)
+
+    const resolution = await uut._resolveRegistryEpoch(claim)
+    assert.equal(resolution.height, 915000)
+    assert.equal(resolution.epoch.registryTxid, TXID_E0)
+  })
+
+  it('should fail closed with a distinct F3 reason when blockhash height resolution fails', async () => {
+    const claim = mockData.claimValidTxDetails01
+    uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)])
+    sandbox.stub(uut.wallet.bchjs.Blockchain, 'getBlockHeader').rejects(new Error('header unavailable'))
+
+    const resolution = await uut._resolveRegistryEpoch(claim)
+
+    assert.property(resolution, 'error')
+    assert.include(resolution.error, 'F3')
+    assert.include(resolution.error, 'blockhash')
+    assert.include(resolution.error, 'could not be resolved')
+  })
+
+  it('should reject with F10 when the last successful registry sync is stale', async () => {
+    uut.adapters.poolRegistry = makeRegistry(
+      [epoch(TXID_E0, POOL_A, 900000, 2000)],
+      { lastSyncAt: Date.now() - 10000, maxStalenessMs: 1000 }
+    )
+    const payment = paymentTx([pay(POOL_A, 2000)])
+    stubClaim({ payment, claimHeight: 915000 })
+
+    const result = await uut.processPinClaim(inObj())
+
+    assert.equal(result.success, false)
+    assert.include(result.details, 'F10')
+    assert.include(result.details, 'stale')
+  })
+
+  it('should return 503 from the payment-address endpoint when the chain tip is unknown', async () => {
+    const registry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)])
+    registry.getCurrentEpoch = async () => {
+      const err = new Error('tip unavailable')
+      err.code = 'POOL_REGISTRY_TIP_UNKNOWN'
+      throw err
+    }
+    uut.adapters.poolRegistry = registry
+
+    try {
+      await uut.getPaymentAddress()
+      assert.fail('Unexpected code path')
+    } catch (err) {
+      assert.equal(err.status, 503)
+      assert.include(err.message, 'chain tip')
+    }
+  })
+
+  describe('#retry validation', () => {
+    const CID = 'bafybeicd455l7c6mxiogptqcg6md474qmzzmzobgzu4vfms4wnek2hxguy'
+
+    function makePinRecord (overrides = {}) {
+      return {
+        cid: CID,
+        filename: 'test.txt',
+        claimTxid: CLAIM_TXID,
+        paymentKind: 'bch-pool',
+        registryTxid: TXID_E0,
+        epochValidFromHeight: 900000,
+        epochSatsPerMb: 2000,
+        payoutAddress: POOL_A,
+        satsPaid: 1960,
+        dataPinned: false,
+        save: sandbox.stub().resolves(true),
+        ...overrides
+      }
+    }
+
+    function stubPinSuccess () {
+      sandbox.stub(uut, '_getCidWithTimeout').resolves(1000000)
+      sandbox.stub(uut, '_pinOnNode').resolves()
+      sandbox.stub(uut, '_mirrorToLighthouse').resolves(null)
+      sandbox.stub(uut, '_provideCid').resolves()
+    }
+
+    function stubDeleteTracking () {
+      const deleteOne = sandbox.stub().resolves(true)
+      sandbox.stub(uut.adapters.localdb.Pins, 'findOne').resolves({ deleteOne })
+      return deleteOne
+    }
+
+    it('should not delete a paid claim when ensureFresh throws during retry', async () => {
+      const ensureFresh = sandbox.stub().rejects(new Error('registry down'))
+      uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)], { ensureFresh })
+      stubPinSuccess()
+      const deleteOne = stubDeleteTracking()
+
+      // A legacy/partial registry record with no stored rate. The retry path
+      // must fail non-definitively and keep the paid record, never re-resolve.
+      const pinData = makePinRecord({ epochSatsPerMb: undefined })
+
+      const result = await uut._tryToGetCid({ pinData })
+
+      assert.isFalse(result)
+      assert.isFalse(deleteOne.called)
+      assert.isFalse(ensureFresh.called)
+    })
+
+    it('should keep the intake verdict when the epoch rate changes after intake', async () => {
+      // The registry now says 5000 sats/MB; the claim was accepted at 2000.
+      uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E1, POOL_B, 920000, 5000)])
+      stubPinSuccess()
+      const deleteOne = stubDeleteTracking()
+      const pinData = makePinRecord({
+        registryTxid: TXID_E1,
+        epochValidFromHeight: 920000,
+        epochSatsPerMb: 2000,
+        payoutAddress: POOL_A,
+        satsPaid: 1960
+      })
+
+      const result = await uut._tryToGetCid({ pinData })
+
+      assert.isTrue(result)
+      assert.isFalse(deleteOne.called)
+      assert.isTrue(pinData.save.calledOnce)
+      assert.isTrue(pinData.dataPinned)
+    })
+
+    it('should not re-price a bch-pool record when the registry is disabled after intake', async () => {
+      uut.config.poolRegistryController = null
+      uut.config.poolRegistryEnabled = false
+      uut.config.satsPerMb = 10000
+      uut.config.payoutAddress = OTHER_ADDRESS
+      uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)], { enabled: false })
+      stubPinSuccess()
+      const deleteOne = stubDeleteTracking()
+      const pinData = makePinRecord({ satsPaid: 1960 })
+
+      const result = await uut._tryToGetCid({ pinData })
+
+      assert.isTrue(result)
+      assert.isFalse(deleteOne.called)
+      assert.isTrue(pinData.dataPinned)
+    })
+
+    it('should still delete a registry record for a definitive payment failure', async () => {
+      uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)])
+      stubPinSuccess()
+      const deleteOne = stubDeleteTracking()
+      const pinData = makePinRecord({ satsPaid: 100 })
+
+      const result = await uut._tryToGetCid({ pinData })
+
+      assert.isFalse(result)
+      assert.isTrue(deleteOne.calledOnce)
+    })
   })
 })

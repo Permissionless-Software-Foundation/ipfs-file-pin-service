@@ -10,7 +10,8 @@
     registry-tier records.
   - `satsPaid` is the satoshis paid to `payoutAddress` by that TX.
   - Registry-tier records also carry the resolved epoch provenance:
-    `registryTxid` and `epochValidFromHeight`.
+    `registryTxid`, `epochValidFromHeight` and the epoch rate (`epochSatsPerMb`)
+    used at intake, so retries never re-resolve or re-price the claim.
   No PSF-token fields are written for new records (PS010 §8.2).
 */
 
@@ -27,6 +28,7 @@ class Pin {
       payoutAddress,
       registryTxid,
       epochValidFromHeight,
+      epochSatsPerMb,
       filename,
       address
     } = inObj
@@ -77,6 +79,9 @@ class Pin {
     if (registryTxid) pinData.registryTxid = registryTxid
     if (epochValidFromHeight !== undefined && epochValidFromHeight !== null) {
       pinData.epochValidFromHeight = epochValidFromHeight
+    }
+    if (epochSatsPerMb !== undefined && epochSatsPerMb !== null) {
+      pinData.epochSatsPerMb = epochSatsPerMb
     }
 
     return pinData
