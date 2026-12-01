@@ -15,12 +15,16 @@ import { encodeAnnouncement } from 'psffpp-payments/lib/pool-registry/index.js'
 
 // Local libraries
 import PoolRegistry from '../../../src/adapters/pool-registry.js'
+import { decodeCashAddress } from '../../../src/use-cases/bch-payment.js'
 
 const ZERO_TXID = '0'.repeat(64)
 const CONTROLLER = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
 const OTHER_ADDRESS = 'bitcoincash:qqkg30ryje97al52htqwvveha538y7gttywut3cdqv'
-const POOL_A = 'bitcoincash:pzypdf3wv89zy75mvjj4aetn63nq8sc3cufmnkzzjq'
+// A genuine P2SH32 pool deposit address (32-byte hash of 0xc0).
+const POOL_A = 'bitcoincash:p0qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvqc6rzpwlt'
 const POOL_B = 'bitcoincash:pvg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zch7f55mh'
+// A valid P2SH20 address, used only to prove a non-P2SH32 announcement is rejected.
+const POOL_P2SH20 = 'bitcoincash:prq0lmsqqqqqqqqqqqqqqqqqqqqqqqqqqq4newya47'
 
 const TXID_GENESIS = '11'.repeat(32)
 const TXID_CHILD = '22'.repeat(32)
@@ -89,6 +93,7 @@ function makeWallet (state) {
       return Array.isArray(state.history) ? state.history.slice() : state.history
     },
     async getTxData (txids) {
+      if (state.txDataCalls) state.txDataCalls.push(txids.slice())
       if (state.txDataError) throw new Error(state.txDataError)
       return state.txs.filter(tx => txids.includes(tx.txid))
     },
@@ -109,15 +114,60 @@ function makeWallet (state) {
   }
 }
 
-function announcementTx ({ txid, height, controller = CONTROLLER, poolCashAddr = POOL_A, validFromHeight = 900000, satsPerMb = 2000, prevRegistryTxid = ZERO_TXID }) {
+function parentTxidFor (txid) {
+  // A deterministic parent txid for each announcement, so a fixture never
+  // accidentally spends from another fixture's parent.
+  return `55${txid.slice(2)}`
+}
+
+function p2pkhScript (address) {
+  return `76a914${decodeCashAddress(address).hash}88ac`
+}
+
+function parentTx ({ txid, address = CONTROLLER, scriptHex }) {
+  return {
+    txid,
+    vin: [{ txid: ZERO_TXID, vout: 0 }],
+    vout: [{ n: 0, scriptPubKey: { hex: scriptHex || p2pkhScript(address) } }]
+  }
+}
+
+function announcementTx ({
+  txid,
+  height,
+  controller = CONTROLLER,
+  parentAddress = controller,
+  parentTxid = parentTxidFor(txid),
+  poolCashAddr = POOL_A,
+  validFromHeight = 900000,
+  satsPerMb = 2000,
+  prevRegistryTxid = ZERO_TXID
+}) {
   const { scriptHex } = encodeAnnouncement({ poolCashAddr, validFromHeight, satsPerMb, prevRegistryTxid })
 
   return {
     txid,
     height,
-    vin: [{ address: controller }],
-    vout: [{ scriptPubKey: { hex: scriptHex } }]
+    // `address` is what the API reports. Auth must ignore it and use the parent
+    // output's script instead. `_parentAddress` is fixture metadata for
+    // parentsFor(); it is not part of the transaction shape the adapter reads.
+    vin: [{ txid: parentTxid, vout: 0, address: controller }],
+    vout: [{ scriptPubKey: { hex: scriptHex } }],
+    _parentAddress: parentAddress
   }
+}
+
+// Build the parent TXs a set of fixtures spends from, unless the test provides
+// a custom parent with the same txid or deliberately omits the parent.
+function parentsFor (txs) {
+  const parents = []
+  for (const tx of txs) {
+    const vin = tx.vin && tx.vin[0]
+    if (!vin || !vin.txid) continue
+    if (txs.some(item => item.txid === vin.txid) || parents.some(item => item.txid === vin.txid)) continue
+    parents.push(parentTx({ txid: vin.txid, address: tx._parentAddress || vin.address || CONTROLLER }))
+  }
+  return parents
 }
 
 function registryConfig (overrides = {}) {
@@ -144,7 +194,10 @@ describe('#pool-registry-adapter', () => {
   })
 
   function build ({ history = [], txs = [], config = registryConfig(), docs = [], walletState = {} } = {}) {
-    const state = { history, txs, ...walletState }
+    // Supply the parent TX each fixture's first input spends, unless the test
+    // deliberately omits it or supplies its own (for example the spoof case).
+    const autoParents = walletState.omitParents ? [] : parentsFor(txs)
+    const state = { history, txs: [...txs, ...autoParents], ...walletState }
     const Model = new FakeModel(docs)
     const uut = new PoolRegistry({ config, Model, wallet: makeWallet(state) })
     return { uut, Model, state }
@@ -210,7 +263,86 @@ describe('#pool-registry-adapter', () => {
   it('should reject a controller that appears only in a later vin', async () => {
     const tx = announcementTx({ txid: TXID_GENESIS, height: 100, controller: OTHER_ADDRESS })
     // The controller is present, but not as the first input's prevout address.
-    tx.vin.push({ address: CONTROLLER })
+    tx.vin.push({ txid: parentTxidFor(TXID_CHILD), vout: 0, address: CONTROLLER })
+    const { uut } = build({ history: [{ tx_hash: TXID_GENESIS, height: 100 }], txs: [tx] })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 0)
+    assert.deepEqual(await uut.list(), [])
+    assert.isTrue(errorStub.calledWithMatch(sinon.match(/first input is not the configured controller/)))
+  })
+
+  it('should accept an announcement whose first input spends the controller P2PKH script', async () => {
+    const tx = announcementTx({ txid: TXID_GENESIS, height: 100 })
+    const { uut } = build({ history: [{ tx_hash: TXID_GENESIS, height: 100 }], txs: [tx] })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 1)
+    assert.equal((await uut.list())[0].registryTxid, TXID_GENESIS)
+    assert.isFalse(errorStub.calledWithMatch(sinon.match(/could not be fetched/)))
+  })
+
+  it('should reject a first input whose parent script belongs to another address', async () => {
+    const tx = announcementTx({ txid: TXID_GENESIS, height: 100, parentAddress: OTHER_ADDRESS })
+    const { uut } = build({ history: [{ tx_hash: TXID_GENESIS, height: 100 }], txs: [tx] })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 0)
+    assert.deepEqual(await uut.list(), [])
+    assert.isTrue(errorStub.calledWithMatch(sinon.match(/first input is not the configured controller/)))
+  })
+
+  it('should reject and log an announcement whose parent TX cannot be fetched', async () => {
+    const tx = announcementTx({ txid: TXID_GENESIS, height: 100 })
+    const { uut } = build({
+      history: [{ tx_hash: TXID_GENESIS, height: 100 }],
+      txs: [tx],
+      walletState: { omitParents: true }
+    })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 0)
+    assert.deepEqual(await uut.list(), [])
+    assert.isTrue(errorStub.calledWithMatch(sinon.match(/parent TX .* could not be fetched/)))
+  })
+
+  it('should memoise parent lookups within one sync pass', async () => {
+    const sharedParent = '66'.repeat(32)
+    const genesis = announcementTx({ txid: TXID_GENESIS, height: 100, parentTxid: sharedParent })
+    const child = announcementTx({
+      txid: TXID_CHILD,
+      height: 200,
+      parentTxid: sharedParent,
+      validFromHeight: 920000,
+      prevRegistryTxid: TXID_GENESIS
+    })
+    const { uut, state } = build({
+      history: [{ tx_hash: TXID_GENESIS, height: 100 }, { tx_hash: TXID_CHILD, height: 200 }],
+      txs: [genesis, child],
+      walletState: { txDataCalls: [] }
+    })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 2)
+    assert.equal(state.txDataCalls.filter(txids => txids.length === 1 && txids[0] === sharedParent).length, 1)
+  })
+
+  it('should reject an API-claimed controller address when the parent script says otherwise', async () => {
+    const tx = announcementTx({
+      txid: TXID_GENESIS,
+      height: 100,
+      controller: CONTROLLER,
+      parentAddress: OTHER_ADDRESS
+    })
+    // The spoof: the API insists the first input is the controller, but the
+    // parent output it actually spends pays another address.
+    assert.equal(tx.vin[0].address, CONTROLLER)
+
     const { uut } = build({ history: [{ tx_hash: TXID_GENESIS, height: 100 }], txs: [tx] })
 
     const result = await uut.syncFromAuthority()
@@ -265,6 +397,28 @@ describe('#pool-registry-adapter', () => {
     assert.equal(result.accepted, 0)
     assert.deepEqual(await uut.list(), [])
     assert.isTrue(errorStub.calledWithMatch(sinon.match(/chain gap or unknown parent/)))
+  })
+
+  it('should reject a PSP1 announcement whose pool address is P2PKH', async () => {
+    const tx = announcementTx({ txid: TXID_GENESIS, height: 100, poolCashAddr: CONTROLLER })
+    const { uut } = build({ history: [{ tx_hash: TXID_GENESIS, height: 100 }], txs: [tx] })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 0)
+    assert.deepEqual(await uut.list(), [])
+    assert.isTrue(errorStub.calledWithMatch(sinon.match(/poolCashAddr must be a P2SH32 address/)))
+  })
+
+  it('should reject a PSP1 announcement whose pool address is P2SH20', async () => {
+    const tx = announcementTx({ txid: TXID_GENESIS, height: 100, poolCashAddr: POOL_P2SH20 })
+    const { uut } = build({ history: [{ tx_hash: TXID_GENESIS, height: 100 }], txs: [tx] })
+
+    const result = await uut.syncFromAuthority()
+
+    assert.equal(result.accepted, 0)
+    assert.deepEqual(await uut.list(), [])
+    assert.isTrue(errorStub.calledWithMatch(sinon.match(/poolCashAddr must be a P2SH32 address/)))
   })
 
   it('should skip and log a malformed PSP1 record', async () => {
@@ -344,7 +498,8 @@ describe('#pool-registry-adapter', () => {
 
     // A real on-chain announcement then becomes authoritative.
     state.history = [{ tx_hash: TXID_GENESIS, height: 900 }]
-    state.txs = [announcementTx({ txid: TXID_GENESIS, height: 900, validFromHeight: 900000 })]
+    const genesis = announcementTx({ txid: TXID_GENESIS, height: 900, validFromHeight: 900000 })
+    state.txs = [genesis, ...parentsFor([genesis])]
 
     await uut.syncFromAuthority()
     epochs = await uut.list()
@@ -537,7 +692,7 @@ describe('#pool-registry-adapter', () => {
 
     const state = {
       history: [{ tx_hash: TXID_GENESIS, height: 100 }, { tx_hash: TXID_CHILD, height: 200 }],
-      txs: [genesis, child],
+      txs: [genesis, child, ...parentsFor([genesis, child])],
       batchCalls: 0
     }
     const wallet = {

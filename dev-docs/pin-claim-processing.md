@@ -36,8 +36,9 @@ Entry points:
 | `PAYOUT_ADDRESS` | `payoutAddress` | BCH address that receives pin payments. Defaults to the PSF `pinning` wallet (`bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr`). |
 | `SATS_PER_MB` | `satsPerMb` | Price of pinning, in satoshis per MB per year. **Required** — unset means every claim is rejected (fail closed). |
 | `ACCEPT_BCH_PAYMENT` | `acceptBchPayment` | `false` disables claim intake entirely (default `true`). |
+| `ACCEPT_BCH_POOL_PAYMENT` | `acceptBchPoolPayment` | `false` rejects pool-tier claims while the registry keeps syncing and serving (default `true`). See below. |
 | — | `maxPinSize` | Maximum file size in bytes (unchanged). |
-| `POOL_REGISTRY_CONTROLLER` | `poolRegistryController` | Interim PSP1 announcement authority (cashaddr). Unset = registry disabled. |
+| `POOL_REGISTRY_CONTROLLER` | `poolRegistryController` | Interim PSP1 announcement authority (cashaddr, P2PKH). Unset = registry disabled. |
 | `POOL_REGISTRY_SYNC_MS` | `poolRegistrySyncMs` | Authority-history refresh interval; default `300000` (5 min). Zero is rejected at startup. |
 | `POOL_REGISTRY_MAX_STALENESS_MS` | `poolRegistryMaxStalenessMs` | Validation fails closed (F10) when the last successful sync is older than this; default `3 x POOL_REGISTRY_SYNC_MS`. |
 | `POOL_REGISTRY_HISTORY_FROM` | `poolRegistryHistoryFrom` | Block-height floor when paging authority history; default `0`. |
@@ -46,8 +47,18 @@ Entry points:
 With the registry disabled, both `PAYOUT_ADDRESS` and `SATS_PER_MB` must be set
 for the service to accept claims or to serve a payment address. There is no
 hardcoded fallback address and no fallback rate. With the registry enabled, the
-controller must canonicalize to a cashaddr at startup or the service refuses to
-start; it never silently falls back to the static config.
+controller must canonicalize to a P2PKH cashaddr at startup or the service
+refuses to start; it never silently falls back to the static config.
+
+`ACCEPT_BCH_POOL_PAYMENT=false` is an intake switch, not a registry switch. The
+adapter still syncs, `GET /ipfs/pool-registry` still returns the full epoch list,
+and `GET /ipfs/payment-address` still serves the epoch active at the chain tip so
+clients are not broken. Claims are validated with the Phase-1 static
+`PAYOUT_ADDRESS` / `SATS_PER_MB` instead of an epoch, and a payment that pays any
+known registry pool address is rejected with a distinct
+`ACCEPT_BCH_POOL_PAYMENT=false` reason (instead of being reported as a generic
+wrong-address payment). Pool claims are enabled again by setting the variable to
+anything other than `false` (default `true`).
 
 ## Payment flow (PS010 §6)
 
@@ -128,10 +139,15 @@ requiredSats({ fileSizeBytes, satsPerMb }) =
     A payment to the wrong epoch address is rejected with a reason naming the
     expected pool address and claim block height.
 - **Address normalization**: the payout address and every payment output are
-  decoded to their CashAddr *locking payload* (`P2PKH:<hash>` / `P2SH:<hash>`).
-  Payloads are compared, not display strings, so prefixed/prefix-less forms of
-  the same address match. Token-aware (`simpleledger:` / `S:`) forms and
-  non-BCH prefixes are rejected; P2SH20 and P2SH32 payloads are never conflated.
+  decoded to their CashAddr *locking payload*
+  (`<network>:P2PKH:<hash>`, `<network>:P2SH20:<hash>`, `<network>:P2SH32:<hash>`).
+  Payloads are compared, not display strings, so prefixed/prefix-less forms on
+  the same network match, while mainnet and testnet addresses with the same hash
+  never compare equal. The version byte's size nibble is checked against the
+  actual hash length (P2PKH must be 20 bytes; P2SH20 is 20 bytes, P2SH32 is 32);
+  an address whose payload contradicts its declared size is rejected with a
+  distinct message. Token-aware (`simpleledger:` / `S:`) forms and non-BCH
+  prefixes are rejected; P2SH20 and P2SH32 payloads are never conflated.
 - **Sats paid**: `satsPaid = Σ vout[i].value` over outputs whose normalized
   payload equals the payout address. Multiple payout outputs all count; change
   and other outputs never count.
@@ -238,11 +254,19 @@ repo does not reimplement the codec.
 
 - **Decode:** `isPsP1(vout[0].scriptPubKey.hex)` detects
   `6a0450535031`, then `decodeAnnouncement(...)` returns the frozen fields.
-- **Auth (interim, PS010 §4.2):** only the **first input's prevout address**,
-  compared by canonicalized locking payload, may authorise an announcement.
-  "Controller somewhere later in the vin list" is not accepted. The long-term
-  council PS009 v2 approval check has a marked TODO hook in
-  `_isAuthorised`; today's tier is bootstrap only.
+- **Auth (interim, PS010 §4.2):** only the **first input's prevout** may
+  authorise an announcement, proved by fetching that input's parent transaction
+  and comparing `vout[vin.vout].scriptPubKey.hex` with the P2PKH locking script
+  built from the configured controller (`76 a9 14 <20-byte hash> 88 ac`). API
+  display fields such as `vin[0].address` are never trusted. "Controller
+  somewhere later in the vin list" is not accepted. If the parent transaction
+  cannot be fetched, the announcement is logged and skipped; a stalled sync is
+  safe, a wrongly authorised announcement is not. Parent lookups are memoised
+  within one sync pass. The long-term council PS009 v2 approval check has a
+  marked TODO hook in `_isAuthorised`; today's tier is bootstrap only.
+- **Pool address rule:** an announcement's `poolCashAddr` must be a genuine
+  P2SH32 address (32-byte hash). P2PKH and P2SH20 announcements are rejected
+  with a distinct reason, matching the `announce-registry` CLI rule.
 - **Chain rule:** candidates are indexed by `prevRegistryTxid` and walked
   forward from the accepted tip (or 32 zero bytes when there is no on-chain
   tip). This is deterministic even when two announcements are mined in the same
@@ -266,10 +290,11 @@ repo does not reimplement the codec.
   `{ success: true, lastSyncAt, lastSyncOk, lastError, maxStalenessMs, epochs: [...] }`
   oldest first, with per-epoch `isSeed`. An unconfigured registry returns an
   empty list, not an error.
-- **Out of scope:** `ACCEPT_BCH_POOL_PAYMENT` is deliberately not implemented in
-  this PR. Pool payments are gated by the opt-in registry controller, not by a
-  second payment-method flag; a future PR can add it without changing the wire
-  or DB fields.
+- **Payment switch:** `ACCEPT_BCH_POOL_PAYMENT` gates pool-tier intake only. It
+  does not stop the registry timer, the `GET /ipfs/pool-registry` inspection
+  endpoint, or the epoch served by `GET /ipfs/payment-address`. While it is
+  false, non-pool claims use the static Phase-1 address/rate and pool-address
+  payments are rejected with a distinct reason; no wire or DB field changes.
 
 ## Pin record fields
 

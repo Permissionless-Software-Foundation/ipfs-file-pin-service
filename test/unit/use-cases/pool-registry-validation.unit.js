@@ -17,7 +17,7 @@ import mockData, { PAYOUT_ADDRESS, OTHER_ADDRESS, makeClaimTxDetails } from '../
 import config from '../../../config/index.js'
 
 const CONTROLLER = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
-const POOL_A = 'bitcoincash:pzypdf3wv89zy75mvjj4aetn63nq8sc3cufmnkzzjq'
+const POOL_A = 'bitcoincash:p0qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvqc6rzpwlt'
 const POOL_B = 'bitcoincash:pvg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zch7f55mh'
 const TXID_E0 = 'aa'.repeat(32)
 const TXID_E1 = 'bb'.repeat(32)
@@ -119,12 +119,14 @@ describe('#pool-registry-validation', () => {
       poolRegistryController: config.poolRegistryController,
       poolRegistryEnabled: config.poolRegistryEnabled,
       acceptBchPayment: config.acceptBchPayment,
+      acceptBchPoolPayment: config.acceptBchPoolPayment,
       maxPinSize: config.maxPinSize
     }
 
     uut.config.payoutAddress = PAYOUT_ADDRESS
     uut.config.satsPerMb = 2000
     uut.config.acceptBchPayment = true
+    uut.config.acceptBchPoolPayment = true
     uut.config.poolRegistryController = CONTROLLER
     uut.config.poolRegistryEnabled = true
   })
@@ -208,6 +210,71 @@ describe('#pool-registry-validation', () => {
     const result = await uut.getPoolRegistry()
 
     assert.deepEqual(result, { success: true, epochs: [] })
+  })
+
+  it('should keep syncing and serving the registry and payment address when pool payments are disabled', async () => {
+    uut.config.acceptBchPoolPayment = false
+    const registry = makeRegistry([
+      epoch(TXID_E0, POOL_A, 900000, 2000),
+      epoch(TXID_E1, POOL_B, 920000, 3000)
+    ])
+    uut.adapters.poolRegistry = registry
+
+    const paymentAddress = await uut.getPaymentAddress()
+    const registryList = await uut.getPoolRegistry()
+
+    assert.deepEqual(paymentAddress, {
+      address: POOL_B,
+      satsPerMb: 3000,
+      validFromHeight: 920000,
+      registryTxid: TXID_E1
+    })
+    assert.equal(registryList.success, true)
+    assert.deepEqual(registryList.epochs.map(item => item.registryTxid), [TXID_E0, TXID_E1])
+  })
+
+  it('should reject a pool-tier claim with a distinct reason when pool payments are disabled', async () => {
+    uut.config.acceptBchPoolPayment = false
+    uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)])
+    const payment = paymentTx([pay(POOL_A, 2000)])
+    stubClaim({ payment, claimHeight: 915000 })
+
+    const result = await uut.processPinClaim(inObj())
+
+    assert.equal(result.success, false)
+    assert.include(result.details, 'Pool-tier BCH payments are disabled')
+    assert.include(result.details, 'ACCEPT_BCH_POOL_PAYMENT=false')
+    assert.include(result.details, POOL_A)
+  })
+
+  it('should use the Phase-1 static config for non-pool claims when pool payments are disabled', async () => {
+    uut.config.acceptBchPoolPayment = false
+    uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)])
+    const payment = paymentTx([pay(PAYOUT_ADDRESS, 2000)])
+    stubClaim({ payment, claimHeight: 915000 })
+    sandbox.stub(uut, 'handleRenewal').resolves(true)
+    sandbox.stub(uut, 'pinCid').resolves()
+
+    const origPins = uut.adapters.localdb.Pins
+    let captured
+    class PinsMock {
+      constructor (model) { captured = model }
+      async save () { return true }
+      static async findOne () { return null }
+    }
+    uut.adapters.localdb.Pins = PinsMock
+
+    try {
+      const result = await uut.processPinClaim(inObj())
+
+      assert.equal(result.success, true)
+      assert.equal(captured.paymentKind, 'bch-payment')
+      assert.equal(captured.payoutAddress, PAYOUT_ADDRESS)
+      assert.isUndefined(captured.registryTxid)
+      assert.equal(captured.satsPaid, 2000)
+    } finally {
+      uut.adapters.localdb.Pins = origPins
+    }
   })
 
   it('should reject an unconfirmed claim in the registry tier', async () => {

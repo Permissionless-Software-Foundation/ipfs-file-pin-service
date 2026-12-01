@@ -145,6 +145,7 @@ class IpfsUseCases {
     this._validationInput = this._validationInput.bind(this)
     this._claimHeight = this._claimHeight.bind(this)
     this._claimIsConfirmed = this._claimIsConfirmed.bind(this)
+    this._findPoolPayment = this._findPoolPayment.bind(this)
     this._blockHeightFromHash = this._blockHeightFromHash.bind(this)
     this.getPaymentAddress = this.getPaymentAddress.bind(this)
     this.getPoolRegistry = this.getPoolRegistry.bind(this)
@@ -260,6 +261,35 @@ class IpfsUseCases {
       // path below; do not collapse it into "not confirmed".
       return false
     }
+  }
+
+  // Identify a payment that pays any known registry pool address. Used only
+  // when ACCEPT_BCH_POOL_PAYMENT=false: pool-tier claims are rejected with a
+  // distinct reason while the rest of intake keeps Phase-1 static behaviour.
+  async _findPoolPayment (paymentTxDetails) {
+    const registry = this.adapters && this.adapters.poolRegistry
+    if (!registry || typeof registry.list !== 'function') return null
+
+    let epochs
+    try {
+      epochs = await registry.list()
+    } catch (err) {
+      console.error('Pool registry list failed while pool payments are disabled: ', err)
+      return null
+    }
+
+    for (const epoch of epochs || []) {
+      if (!epoch || typeof epoch.poolAddress !== 'string') continue
+      try {
+        const payment = sumSatsToPayout({ txDetails: paymentTxDetails, payoutAddress: epoch.poolAddress })
+        if (payment.satsPaid > 0) return { epoch, satsPaid: payment.satsPaid }
+      } catch (err) {
+        // An unusable stored pool address cannot match a payment output.
+        continue
+      }
+    }
+
+    return null
   }
 
   // Resolve the registry epoch active at the claim's confirmed height. The
@@ -508,7 +538,12 @@ class IpfsUseCases {
 
       // Fail closed if the BCH payment path is not configured. There is no
       // fallback address and no fallback rate (PS010 §7.3 F1/F7).
+      //
+      // `registryEnabled` still controls the inspection endpoints; pool claims
+      // additionally require ACCEPT_BCH_POOL_PAYMENT. When that flag is false,
+      // validation deliberately falls back to the Phase-1 static config.
       const registryEnabled = this._registryEnabled()
+      const poolClaimsEnabled = registryEnabled && this.config.acceptBchPoolPayment !== false
       const staticPayoutAddress = this.config.payoutAddress
       const staticSatsPerMb = this.config.satsPerMb
 
@@ -519,9 +554,9 @@ class IpfsUseCases {
         }
       }
 
-      // The registry supplies the address and rate when enabled. Phase 1 keeps
-      // the exact static-config checks below.
-      if (!registryEnabled) {
+      // The registry supplies the address and rate only when pool claims are
+      // enabled. Without them, keep the exact Phase-1 static-config checks.
+      if (!poolClaimsEnabled) {
         if (!staticPayoutAddress || typeof staticPayoutAddress !== 'string') {
           return {
             success: false,
@@ -607,6 +642,20 @@ class IpfsUseCases {
       // Registry tier: resolve the epoch that was active at the claim's
       // confirmed block height. Historical claims stay valid after rotation
       // because the epoch is chosen by height, not by the current config.
+      // Pool payments are disabled: reject a payment to any registry pool
+      // address with a distinct reason instead of silently treating it as a
+      // wrong-address Phase-1 payment. Non-pool claims continue on the static
+      // Phase-1 path below.
+      if (registryEnabled && !poolClaimsEnabled) {
+        const poolPayment = await this._findPoolPayment(paymentTxDetails)
+        if (poolPayment) {
+          return {
+            success: false,
+            details: `Pool-tier BCH payments are disabled (ACCEPT_BCH_POOL_PAYMENT=false). Payment TX ${paymentTxid} pays registry pool address ${poolPayment.epoch.poolAddress} (${poolPayment.satsPaid} sats). Rejecting pin claim.`
+          }
+        }
+      }
+
       let payoutAddress = staticPayoutAddress
       let satsPerMb = staticSatsPerMb
       let paymentKind = 'bch-payment'
@@ -616,7 +665,7 @@ class IpfsUseCases {
       let registryEpoch = null
       let claimHeight = null
 
-      if (registryEnabled) {
+      if (poolClaimsEnabled) {
         if (!(await this._claimIsConfirmed(claimTxDetails))) {
           return {
             success: false,

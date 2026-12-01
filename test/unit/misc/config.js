@@ -174,7 +174,8 @@ describe('#config POOL_REGISTRY', () => {
     'POOL_REGISTRY_HISTORY_FROM',
     'POOL_REGISTRY_SEED_ADDRESS',
     'POOL_REGISTRY_SEED_VALID_FROM',
-    'POOL_REGISTRY_SEED_SATS_PER_MB'
+    'POOL_REGISTRY_SEED_SATS_PER_MB',
+    'ACCEPT_BCH_POOL_PAYMENT'
   ]
   const CONTROLLER = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
   let saved
@@ -204,6 +205,7 @@ describe('#config POOL_REGISTRY', () => {
     assert.equal(config.poolRegistryMaxStalenessMs, 900000)
     assert.equal(config.poolRegistryHistoryFrom, 0)
     assert.isNull(config.poolRegistrySeed)
+    assert.isTrue(config.acceptBchPoolPayment)
   })
 
   it('Should enable the registry for a valid controller', async () => {
@@ -219,6 +221,19 @@ describe('#config POOL_REGISTRY', () => {
     assert.equal(config.poolRegistrySyncMs, 60000)
     assert.equal(config.poolRegistryMaxStalenessMs, 180000)
     assert.equal(config.poolRegistryHistoryFrom, 800000)
+  })
+
+  it('Should allow pool payments to be disabled without disabling the registry', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = CONTROLLER
+    process.env.ACCEPT_BCH_POOL_PAYMENT = 'false'
+
+    const config = (await importConfig('pool-registry-payments-off')).default
+
+    assert.equal(config.poolRegistryController, CONTROLLER)
+    assert.isTrue(config.poolRegistryEnabled)
+    assert.isFalse(config.acceptBchPoolPayment)
+    assert.isTrue(config.acceptBchPayment)
   })
 
   it('Should reject a zero refresh interval', async () => {

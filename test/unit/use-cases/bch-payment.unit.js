@@ -15,8 +15,13 @@ import {
 } from '../../../src/use-cases/bch-payment.js'
 
 // The default Phase-1 payout address (a P2PKH address from the PSF 'pinning'
-// wallet). Locking payload: P2PKH:efb0b43fb6c6afb927cdb90e98409acdec16e12f
+// wallet). Locking payload:
+// bitcoincash:P2PKH:efb0b43fb6c6afb927cdb90e98409acdec16e12f
 const PAYOUT_ADDRESS = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
+
+// The same P2PKH payload on testnet. It must never compare equal to the
+// mainnet address.
+const TESTNET_PAYOUT_ADDRESS = 'bchtest:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9u0sut59ll'
 
 // Another valid BCH address, generated with the reference cashaddr encoder.
 const OTHER_ADDRESS = 'bitcoincash:qqkg30ryje97al52htqwvveha538y7gttywut3cdqv'
@@ -26,6 +31,11 @@ const P2SH20_ADDRESS = 'bitcoincash:prq0lmsqqqqqqqqqqqqqqqqqqqqqqqqqqq4newya47'
 
 // A P2SH32 address (32-byte hash of 0x11), generated with the reference encoder.
 const P2SH32_ADDRESS = 'bitcoincash:pvg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zch7f55mh'
+
+// A deliberately invalid encoding: version byte declares P2SH20 (size bits 0)
+// but the payload carries a 32-byte hash. The checksum is valid, so only the
+// type/size rule can reject it.
+const MISMATCHED_P2SH_ADDRESS = 'bitcoincash:ppzyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygz664w4fg'
 
 // Build a payment TX fixture. Values are in BCH, as reported by bch-js.
 function paymentTx (outputs = []) {
@@ -44,34 +54,47 @@ describe('#bch-payment', () => {
       assert.equal(result.prefix, 'bitcoincash')
       assert.equal(result.addressType, 'P2PKH')
       assert.equal(result.hash, 'efb0b43fb6c6afb927cdb90e98409acdec16e12f')
-      assert.equal(result.lockingPayload, 'P2PKH:efb0b43fb6c6afb927cdb90e98409acdec16e12f')
+      assert.equal(result.lockingPayload, 'bitcoincash:P2PKH:efb0b43fb6c6afb927cdb90e98409acdec16e12f')
     })
 
     it('should decode a P2SH20 address', () => {
       const result = decodeCashAddress(P2SH20_ADDRESS)
 
-      assert.equal(result.addressType, 'P2SH')
+      assert.equal(result.addressType, 'P2SH20')
       assert.equal(result.hash, 'c0ffee0000000000000000000000000000000000')
+      assert.equal(result.lockingPayload, 'bitcoincash:P2SH20:c0ffee0000000000000000000000000000000000')
     })
 
-    it('should decode a P2SH32 address payload', () => {
+    it('should decode a genuine P2SH32 address payload', () => {
       const result = decodeCashAddress(P2SH32_ADDRESS)
 
-      assert.equal(result.addressType, 'P2SH')
+      assert.equal(result.addressType, 'P2SH32')
+      assert.equal(result.sizeBits, 3)
       assert.equal(result.hash.length, 64)
-      assert.equal(result.lockingPayload, `P2SH:${'11'.repeat(32)}`)
+      assert.equal(result.lockingPayload, `bitcoincash:P2SH32:${'11'.repeat(32)}`)
+    })
+
+    it('should reject an address whose payload length contradicts its size nibble', () => {
+      try {
+        decodeCashAddress(MISMATCHED_P2SH_ADDRESS)
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'does not match its version byte')
+        assert.include(err.message, 'declared 20 bytes')
+      }
     })
 
     it('should accept an address without a prefix (defaults to bitcoincash)', () => {
       const result = decodeCashAddress(PAYOUT_ADDRESS.replace('bitcoincash:', ''))
 
-      assert.equal(result.lockingPayload, 'P2PKH:efb0b43fb6c6afb927cdb90e98409acdec16e12f')
+      assert.equal(result.lockingPayload, 'bitcoincash:P2PKH:efb0b43fb6c6afb927cdb90e98409acdec16e12f')
     })
 
     it('should accept an all-uppercase address', () => {
       const result = decodeCashAddress(PAYOUT_ADDRESS.toUpperCase())
 
-      assert.equal(result.lockingPayload, 'P2PKH:efb0b43fb6c6afb927cdb90e98409acdec16e12f')
+      assert.equal(result.lockingPayload, 'bitcoincash:P2PKH:efb0b43fb6c6afb927cdb90e98409acdec16e12f')
     })
 
     it('should reject an empty address', () => {
@@ -155,6 +178,14 @@ describe('#bch-payment', () => {
 
     it('should keep P2SH20 and P2SH32 payloads distinct', () => {
       assert.notEqual(normalizeAddress(P2SH20_ADDRESS), normalizeAddress(P2SH32_ADDRESS))
+    })
+
+    it('should keep mainnet and testnet addresses with the same payload distinct', () => {
+      assert.notEqual(normalizeAddress(PAYOUT_ADDRESS), normalizeAddress(TESTNET_PAYOUT_ADDRESS))
+    })
+
+    it('should still compare a genuine P2SH32 address by its prefixed payload', () => {
+      assert.equal(normalizeAddress(P2SH32_ADDRESS), `bitcoincash:P2SH32:${'11'.repeat(32)}`)
     })
   })
 

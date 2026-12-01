@@ -307,6 +307,15 @@ export default {
     ? process.env.ACCEPT_BCH_PAYMENT !== 'false'
     : true,
 
+  // Accept pool-tier (registry) BCH claims. Set ACCEPT_BCH_POOL_PAYMENT=false
+  // to keep syncing and serving the registry for inspection (including the
+  // current epoch from GET /ipfs/payment-address) while validating claims with
+  // the Phase-1 static payoutAddress/satsPerMb. Payments to a registry pool
+  // address are then rejected with a distinct reason.
+  acceptBchPoolPayment: process.env.ACCEPT_BCH_POOL_PAYMENT
+    ? process.env.ACCEPT_BCH_POOL_PAYMENT !== 'false'
+    : true,
+
   // Optional pool registry (PS010 infra-changes deliverable #4). The registry
   // is opt-in: when POOL_REGISTRY_CONTROLLER is unset, the static Phase-1
   // payoutAddress/satsPerMb above remain the only payment source of truth.

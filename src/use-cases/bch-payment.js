@@ -31,6 +31,12 @@ const TOKEN_PREFIXES = ['simpleledger', 'slp', 's']
 // P2SH (1, covering both P2SH20 and P2SH32).
 const ADDRESS_TYPES = { 0: 'P2PKH', 1: 'P2SH' }
 
+// The version byte's low three bits declare the hash length. The CashAddr spec
+// fixes this table: 0 => 160 bits (20 bytes) through 7 => 512 bits (64 bytes).
+// A payload whose length contradicts its declared size is not the address it
+// claims to be, so it must never be treated as comparable.
+const HASH_LENGTH_BY_SIZE_BITS = [20, 24, 28, 32, 40, 48, 56, 64]
+
 // Satoshis in one BCH. bch-js' getTxData() reports vout values in BCH.
 const SATS_PER_BCH = 100000000
 
@@ -154,19 +160,38 @@ export function decodeCashAddress (address) {
 
   const versionByte = bytes[0]
   const type = (versionByte >> 3) & 0x0f
-  const hash = Buffer.from(bytes.slice(1)).toString('hex')
+  const sizeBits = versionByte & 0x07
+  const hashBytes = bytes.slice(1)
+  const hash = Buffer.from(hashBytes).toString('hex')
 
   if (!Object.prototype.hasOwnProperty.call(ADDRESS_TYPES, type)) {
     throw new Error(`Unsupported address type ${type} in address: ${trimmed}`)
   }
 
+  // CashAddr spec: the low three version bits declare the hash size. P2PKH has
+  // exactly one valid size (20 bytes); P2SH may use any declared size, but the
+  // payload must still match it. This is what stops a P2SH20/P2SH32 version-byte
+  // disagreement from comparing equal as the old `P2SH:<same-hash>` key.
+  const declaredHashLength = HASH_LENGTH_BY_SIZE_BITS[sizeBits]
+  if (type === 0 && sizeBits !== 0) {
+    throw new Error(`Address version byte declares a non-P2PKH hash size (${declaredHashLength} bytes) for a P2PKH address: ${trimmed}`)
+  }
+  if (hashBytes.length !== declaredHashLength) {
+    throw new Error(`Address hash length ${hashBytes.length} does not match its version byte (declared ${declaredHashLength} bytes): ${trimmed}`)
+  }
+
+  const addressType = type === 0 ? 'P2PKH' : `P2SH${declaredHashLength}`
+
   return {
     prefix,
     type,
-    addressType: ADDRESS_TYPES[type],
+    sizeBits,
+    addressType,
     hash,
-    // The comparable locking payload. Two addresses match if these are equal.
-    lockingPayload: `${ADDRESS_TYPES[type]}:${hash}`
+    // The comparable locking payload. Two addresses match only if their
+    // network, address type/size and hash are all equal. Including the prefix
+    // keeps mainnet and testnet addresses with the same payload distinct.
+    lockingPayload: `${prefix}:${addressType}:${hash}`
   }
 }
 

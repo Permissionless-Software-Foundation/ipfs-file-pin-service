@@ -27,7 +27,7 @@ import {
 // Local libraries
 import config from '../../config/index.js'
 import PoolRegistryModel from './localdb/models/pool-registry.js'
-import { normalizeAddress } from '../use-cases/bch-payment.js'
+import { decodeCashAddress } from '../use-cases/bch-payment.js'
 
 const TX_BATCH_SIZE = 20
 
@@ -76,14 +76,25 @@ function txScriptHex (txDetails) {
   return null
 }
 
-function firstInputAddress (txDetails) {
+// The first input's prevout. Auth never reads the API-reported input address:
+// that is a display string the API controls, not proof of what the input spends.
+function firstInputOutpoint (txDetails) {
   const vin = txDetails && Array.isArray(txDetails.vin) ? txDetails.vin[0] : null
-  if (!vin) return null
+  if (!vin || typeof vin !== 'object') return null
 
-  if (typeof vin.address === 'string') return vin.address
-  if (typeof vin.cashAddress === 'string') return vin.cashAddress
-  if (vin.scriptSig && typeof vin.scriptSig.address === 'string') return vin.scriptSig.address
-  if (vin.scriptSig && Array.isArray(vin.scriptSig.addresses)) return vin.scriptSig.addresses[0]
+  const txid = vin.txid || vin.tx_hash
+  const vout = Number(vin.vout)
+  if (typeof txid !== 'string' || !/^[0-9a-f]{64}$/i.test(txid)) return null
+  if (!isSafeNonNegativeInteger(vout)) return null
+
+  return { txid: txid.toLowerCase(), vout }
+}
+
+function scriptHexFromOutput (vout) {
+  if (!vout || typeof vout !== 'object') return null
+  if (vout.scriptPubKey && typeof vout.scriptPubKey.hex === 'string') return vout.scriptPubKey.hex
+  if (typeof vout.scriptPubKey === 'string') return vout.scriptPubKey
+  if (typeof vout.script === 'string') return vout.script
   return null
 }
 
@@ -131,6 +142,7 @@ class PoolRegistry {
     this.syncPromise = null
     this.timer = null
     this.normalizedController = null
+    this.controllerScriptHex = null
 
     // Immutable blockhash -> height lookups are memoised. The chain tip is
     // cached for one refresh interval because it does move.
@@ -141,7 +153,12 @@ class PoolRegistry {
     if (this.enabled) {
       // Config already validates this at startup. Keep the guard here too so a
       // programmatic config cannot silently enable an unusable controller.
-      this.normalizedController = normalizeAddress(this.config.poolRegistryController)
+      const controller = decodeCashAddress(this.config.poolRegistryController)
+      if (controller.type !== 0 || controller.hash.length !== 40) {
+        throw new Error(`POOL_REGISTRY_CONTROLLER must be a P2PKH address with a 20-byte hash; got ${controller.addressType}.`)
+      }
+      this.normalizedController = controller.lockingPayload
+      this.controllerScriptHex = `76a914${controller.hash}88ac`
     }
 
     // Bind subfunctions
@@ -369,7 +386,13 @@ class PoolRegistry {
     if (typeof decoded.poolCashAddr !== 'string' || !decoded.poolCashAddr) {
       throw new Error('poolCashAddr is missing')
     }
-    normalizeAddress(decoded.poolCashAddr)
+    // A pool deposit address is a CashScript P2SH32 contract. Accepting a
+    // P2PKH or P2SH20 announcement would let an epoch point payments at an
+    // address that is not the pool, so fail closed with a distinct reason.
+    const pool = decodeCashAddress(decoded.poolCashAddr)
+    if (pool.type !== 1 || pool.addressType !== 'P2SH32') {
+      throw new Error(`poolCashAddr must be a P2SH32 address with a 32-byte hash; got ${pool.addressType} with a ${pool.hash.length / 2}-byte hash`)
+    }
     if (typeof decoded.prevRegistryTxid !== 'string' || !/^[0-9a-f]{64}$/.test(decoded.prevRegistryTxid)) {
       throw new Error(`prevRegistryTxid is not a 32-byte hex txid: ${String(decoded.prevRegistryTxid)}`)
     }
@@ -378,23 +401,56 @@ class PoolRegistry {
     }
   }
 
-  // Interim PS010 §4.2 auth: only the first input's prevout address, compared
-  // by locking payload, may authorise an announcement. "Controller somewhere
-  // later in the vin list" is not accepted.
+  // Fetch the transaction that created the first input's prevout. The API's
+  // `vin[0].address` is not proof; this parent output's script is.
+  async _fetchParentTx (txid) {
+    const wallet = this._walletStack()
+    const data = await wallet.getTxData([txid])
+    const list = txDataList(data)
+    return list.find(tx => tx && String(tx.txid || '').toLowerCase() === txid) || null
+  }
+
+  // Interim PS010 §4.2 auth: only the first input's prevout script may authorise
+  // an announcement. "Controller somewhere later in the vin list" is not
+  // accepted, and neither is an API-reported address: the parent transaction is
+  // fetched and its vout[vin.vout] script must be exactly the P2PKH locking
+  // script derived from the configured controller address.
+  //
+  // A missing parent is not authorisation. It is logged and the announcement is
+  // skipped: a stalled sync is safe, a wrongly authorised announcement is not.
+  // Parent lookups are memoised for the duration of one sync pass.
   //
   // TODO(PS009 v2): replace this with council PS009 v2 approval verification
   // (`ps009v2.validateApproval` + `validateRegistryChain`). The approved datum
   // is the announcement record; no IPFS lookup belongs here. Keep this method
   // as the single auth hook so chain handling does not change.
-  _isAuthorised (txDetails) {
-    const address = firstInputAddress(txDetails)
-    if (!address) return false
+  async _isAuthorised (txDetails, parentCache = new Map()) {
+    const outpoint = firstInputOutpoint(txDetails)
+    if (!outpoint) return false
 
-    try {
-      return normalizeAddress(address) === this.normalizedController
-    } catch (err) {
+    let parent = parentCache.get(outpoint.txid)
+    if (parent === undefined) {
+      try {
+        parent = await this._fetchParentTx(outpoint.txid)
+      } catch (err) {
+        parent = null
+      }
+      parentCache.set(outpoint.txid, parent)
+    }
+
+    if (!parent) {
+      console.error(`PoolRegistry: parent TX ${outpoint.txid} for the first input could not be fetched; refusing to authorise an announcement (fail closed).`)
       return false
     }
+
+    const parentOut = Array.isArray(parent.vout) ? parent.vout[outpoint.vout] : null
+    const scriptHex = scriptHexFromOutput(parentOut)
+    if (!scriptHex) {
+      console.error(`PoolRegistry: parent TX ${outpoint.txid} has no scriptPubKey.hex at vout ${outpoint.vout}; refusing to authorise an announcement (fail closed).`)
+      return false
+    }
+
+    return scriptHex.toLowerCase() === this.controllerScriptHex
   }
 
   // Refresh the registry if the last successful sync is older than the
@@ -476,6 +532,11 @@ class PoolRegistry {
         if (details && details.txid) detailsByTxid.set(String(details.txid).toLowerCase(), details)
       }
 
+      // Parent lookups are memoised within this sync pass only. A parent TX is
+      // immutable, so one fetch is enough even when several announcements spend
+      // from it.
+      const parentCache = new Map()
+
       for (const candidate of candidates) {
         const details = detailsByTxid.get(candidate.txid)
         if (!details) {
@@ -502,7 +563,7 @@ class PoolRegistry {
           continue
         }
 
-        if (!this._isAuthorised(details)) {
+        if (!(await this._isAuthorised(details, parentCache))) {
           console.error(`PoolRegistry: TX ${candidate.txid} is a PSP1 announcement but its first input is not the configured controller ${controller}. Rejecting.`)
           continue
         }
