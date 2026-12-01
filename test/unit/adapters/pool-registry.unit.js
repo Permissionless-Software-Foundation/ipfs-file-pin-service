@@ -29,6 +29,10 @@ const POOL_P2SH20 = 'bitcoincash:prq0lmsqqqqqqqqqqqqqqqqqqqqqqqqqqq4newya47'
 // codec accepts it, so intake is the only place that can reject it.
 const POOL_A_TESTNET = 'bchtest:p0qvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvpsxqcrqvqmajuea2e'
 
+// The same P2PKH payload as CONTROLLER, encoded for testnet. decodeCashAddress()
+// accepts it and it derives the IDENTICAL P2PKH locking script, which is exactly
+// why the controller is mainnet-gated at startup instead of at auth time.
+const CONTROLLER_TESTNET = 'bchtest:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9u0sut59ll'
 const TXID_GENESIS = '11'.repeat(32)
 const TXID_CHILD = '22'.repeat(32)
 const TXID_OTHER_CHILD = '33'.repeat(32)
@@ -434,6 +438,23 @@ describe('#pool-registry-adapter', () => {
     assert.deepEqual(await uut.list(), [])
     assert.isTrue(errorStub.calledWithMatch(sinon.match(/not a mainnet \(bitcoincash:\) address/)))
     assert.isTrue(errorStub.calledWithMatch(sinon.match(/bchtest/)))
+  })
+
+  it('should refuse a testnet-encoded controller at startup (mainnet only)', () => {
+    // A bchtest: address with the same 20-byte hash derives the same P2PKH
+    // script, so it would satisfy _isAuthorised() if it were ever accepted. The
+    // gate is therefore at construction: such a controller cannot be configured
+    // at all, and the auth path is never reached with one.
+    assert.equal(
+      p2pkhScript(CONTROLLER_TESTNET),
+      p2pkhScript(CONTROLLER),
+      'fixture assumption: the testnet controller must derive the same P2PKH script'
+    )
+
+    assert.throws(
+      () => build({ config: registryConfig({ poolRegistryController: CONTROLLER_TESTNET }) }),
+      /POOL_REGISTRY_CONTROLLER must be a mainnet-only \(bitcoincash:\) P2PKH address.*mainnet only/
+    )
   })
 
   it('should refuse a non-mainnet bootstrap seed pool address at startup', () => {

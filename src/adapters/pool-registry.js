@@ -27,7 +27,7 @@ import {
 // Local libraries
 import config from '../../config/index.js'
 import PoolRegistryModel from './localdb/models/pool-registry.js'
-import { decodeCashAddress, decodeMainnetAddress } from '../use-cases/bch-payment.js'
+import { decodeMainnetAddress } from '../use-cases/bch-payment.js'
 
 const TX_BATCH_SIZE = 20
 
@@ -153,9 +153,21 @@ class PoolRegistry {
     if (this.enabled) {
       // Config already validates this at startup. Keep the guard here too so a
       // programmatic config cannot silently enable an unusable controller.
-      const controller = decodeCashAddress(this.config.poolRegistryController)
+      //
+      // The controller is mainnet-gated: decodeMainnetAddress() throws for any
+      // non-bitcoincash: prefix. This matters for auth, not just for display: a
+      // bchtest:/bchreg: address with the same 20-byte hash derives the identical
+      // P2PKH locking script, so a testnet-encoded controller would satisfy the
+      // first-vin proof below. The script compared by _isAuthorised() is derived
+      // from this gated decode and nothing else.
+      let controller
+      try {
+        controller = decodeMainnetAddress(this.config.poolRegistryController)
+      } catch (err) {
+        throw new Error(`POOL_REGISTRY_CONTROLLER must be a mainnet-only (bitcoincash:) P2PKH address: ${err.message}. Refusing to enable the pool registry.`)
+      }
       if (controller.type !== 0 || controller.hash.length !== 40) {
-        throw new Error(`POOL_REGISTRY_CONTROLLER must be a P2PKH address with a 20-byte hash; got ${controller.addressType}.`)
+        throw new Error(`POOL_REGISTRY_CONTROLLER must be a mainnet-only (bitcoincash:) P2PKH address with a 20-byte hash; got ${controller.addressType} (${controller.prefix}:).`)
       }
       this.normalizedController = controller.lockingPayload
       this.controllerScriptHex = `76a914${controller.hash}88ac`
@@ -464,6 +476,10 @@ class PoolRegistry {
       return false
     }
 
+    // this.controllerScriptHex is derived in the constructor from the
+    // mainnet-gated controller address (decodeMainnetAddress), so a parent
+    // output paying a testnet-encoded controller with the same hash can never
+    // reach this comparison: such a controller cannot construct this adapter.
     return scriptHex.toLowerCase() === this.controllerScriptHex
   }
 

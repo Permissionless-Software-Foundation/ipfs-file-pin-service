@@ -178,6 +178,8 @@ describe('#config POOL_REGISTRY', () => {
     'ACCEPT_BCH_POOL_PAYMENT'
   ]
   const CONTROLLER = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
+  // The same P2PKH payload, encoded for testnet.
+  const TESTNET_CONTROLLER = 'bchtest:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9u0sut59ll'
   let saved
 
   before(() => {
@@ -273,6 +275,26 @@ describe('#config POOL_REGISTRY', () => {
     } catch (err) {
       threw = true
       assert.include(err.message, 'POOL_REGISTRY_CONTROLLER')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should refuse to start with a bchtest: controller (mainnet only)', async () => {
+    // The controller is auth material: a testnet address with the same 20-byte
+    // hash derives the same P2PKH locking script, so it must be refused at
+    // startup rather than accepted and compared.
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = TESTNET_CONTROLLER
+
+    let threw = false
+    try {
+      await importConfig('pool-registry-mainnet-only')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'POOL_REGISTRY_CONTROLLER')
+      assert.include(err.message, 'mainnet')
+      assert.include(err.message, 'bchtest')
     }
 
     assert.equal(threw, true)

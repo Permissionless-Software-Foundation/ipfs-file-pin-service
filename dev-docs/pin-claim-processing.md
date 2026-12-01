@@ -43,7 +43,7 @@ Entry points:
 | `ACCEPT_BCH_PAYMENT` | `acceptBchPayment` | `false` disables claim intake entirely (default `true`). |
 | `ACCEPT_BCH_POOL_PAYMENT` | `acceptBchPoolPayment` | `false` rejects pool-tier claims while the registry keeps syncing and serving (default `true`). See below. |
 | — | `maxPinSize` | Maximum file size in bytes (unchanged). |
-| `POOL_REGISTRY_CONTROLLER` | `poolRegistryController` | Interim PSP1 announcement authority (cashaddr, P2PKH). Unset = registry disabled. |
+| `POOL_REGISTRY_CONTROLLER` | `poolRegistryController` | Interim PSP1 announcement authority. Must be a **mainnet** (`bitcoincash:`) P2PKH cashaddr; a `bchtest:`/`bchreg:` controller is refused at startup (see below). Unset = registry disabled. |
 | `POOL_REGISTRY_SYNC_MS` | `poolRegistrySyncMs` | Authority-history refresh interval; default `300000` (5 min). Zero is rejected at startup. |
 | `POOL_REGISTRY_MAX_STALENESS_MS` | `poolRegistryMaxStalenessMs` | Validation fails closed (F10) when the last successful sync is older than this; default `3 x POOL_REGISTRY_SYNC_MS`. |
 | `POOL_REGISTRY_HISTORY_FROM` | `poolRegistryHistoryFrom` | Block-height floor when paging authority history; default `0`. |
@@ -52,8 +52,13 @@ Entry points:
 With the registry disabled, both `PAYOUT_ADDRESS` and `SATS_PER_MB` must be set
 for the service to accept claims or to serve a payment address. There is no
 hardcoded fallback address and no fallback rate. With the registry enabled, the
-controller must canonicalize to a P2PKH cashaddr at startup or the service
-refuses to start; it never silently falls back to the static config.
+controller must canonicalize to a **mainnet** (`bitcoincash:`) P2PKH cashaddr
+at startup or the service refuses to start; it never silently falls back to the
+static config. The mainnet gate is part of the auth rule, not just cosmetics: a
+`bchtest:`/`bchreg:` address with the same 20-byte hash derives the identical
+P2PKH locking script, so it would satisfy the first-vin proof. `decodeMainnetAddress()`
+gates the configured controller, and the script `_isAuthorised()` compares is
+derived from that gated decode and nothing else.
 
 `ACCEPT_BCH_POOL_PAYMENT=false` is an intake switch, not a registry switch. The
 adapter still syncs, `GET /ipfs/pool-registry` still returns the full epoch list,
@@ -265,7 +270,10 @@ repo does not reimplement the codec.
 - **Auth (interim, PS010 §4.2):** only the **first input's prevout** may
   authorise an announcement, proved by fetching that input's parent transaction
   and comparing `vout[vin.vout].scriptPubKey.hex` with the P2PKH locking script
-  built from the configured controller (`76 a9 14 <20-byte hash> 88 ac`). API
+  built from the configured controller (`76 a9 14 <20-byte hash> 88 ac`). That
+  script is derived from the **mainnet-gated** controller address
+  (`decodeMainnetAddress()`), so a testnet/chipnet controller cannot be
+  configured in the first place. API
   display fields such as `vin[0].address` are never trusted. "Controller
   somewhere later in the vin list" is not accepted. If the parent transaction
   cannot be fetched, the announcement is logged and skipped; a stalled sync is

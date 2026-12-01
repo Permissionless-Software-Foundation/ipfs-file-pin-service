@@ -20,7 +20,7 @@
 /* eslint  no-unneeded-ternary:0 */
 
 // Local libraries
-import { normalizeAddress } from '../../src/use-cases/bch-payment.js'
+import { normalizeAddress, normalizeMainnetAddress } from '../../src/use-cases/bch-payment.js'
 
 // Hack to get __dirname back.
 // https://blog.logrocket.com/alternatives-dirname-node-js-es-modules/
@@ -96,13 +96,21 @@ function parsePositiveInt (name, raw, defaultValue) {
 // but is not a usable cashaddr, refuse to start: silently falling back to the
 // static Phase-1 payout address would let an operator believe the registry is
 // active when it is not.
+//
+// The controller must also be a MAINNET (bitcoincash:) address, and this is
+// enforced here, at startup, rather than left to the adapter. The auth proof in
+// PoolRegistry._isAuthorised() compares the announcement's first-input prevout
+// script against the P2PKH script derived from this address; a bchtest:/bchreg:
+// address with the same 20-byte hash derives the *identical* locking script, so
+// a testnet-encoded controller would satisfy the proof. This service is
+// mainnet-only (Chris, 2026-12-01), so such a controller is refused outright.
 function parsePoolRegistryController (raw) {
   if (!raw) return null
 
   try {
-    normalizeAddress(raw)
+    normalizeMainnetAddress(raw)
   } catch (err) {
-    throw new Error(`POOL_REGISTRY_CONTROLLER is not a usable BCH cashaddr (${err.message}). Refusing to start with the pool registry enabled.`)
+    throw new Error(`POOL_REGISTRY_CONTROLLER must be a mainnet-only (bitcoincash:) P2PKH address (${err.message}). Refusing to start with the pool registry enabled.`)
   }
 
   return raw
