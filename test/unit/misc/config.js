@@ -165,3 +165,101 @@ describe('#config BOOTSTRAP_SERVERS', () => {
     assert.deepEqual(config.bootstrapPeers, [PEER_1])
   })
 })
+
+describe('#config POOL_REGISTRY', () => {
+  const KEYS = [
+    'POOL_REGISTRY_CONTROLLER',
+    'POOL_REGISTRY_SYNC_MS',
+    'POOL_REGISTRY_HISTORY_FROM',
+    'POOL_REGISTRY_SEED_ADDRESS',
+    'POOL_REGISTRY_SEED_VALID_FROM',
+    'POOL_REGISTRY_SEED_SATS_PER_MB'
+  ]
+  const CONTROLLER = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
+  let saved
+
+  before(() => {
+    saved = {}
+    for (const key of KEYS) saved[key] = process.env[key]
+  })
+
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+  })
+
+  const importConfig = (tag) => import(`../../../config/env/common.js?${tag}`)
+
+  it('Should be disabled and inert when POOL_REGISTRY_CONTROLLER is unset', async () => {
+    for (const key of KEYS) delete process.env[key]
+
+    const config = (await importConfig('pool-registry0')).default
+
+    assert.isNull(config.poolRegistryController)
+    assert.isFalse(config.poolRegistryEnabled)
+    assert.equal(config.poolRegistrySyncMs, 300000)
+    assert.equal(config.poolRegistryHistoryFrom, 0)
+    assert.isNull(config.poolRegistrySeed)
+  })
+
+  it('Should enable the registry for a valid controller', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = CONTROLLER
+    process.env.POOL_REGISTRY_SYNC_MS = '60000'
+    process.env.POOL_REGISTRY_HISTORY_FROM = '800000'
+
+    const config = (await importConfig('pool-registry1')).default
+
+    assert.equal(config.poolRegistryController, CONTROLLER)
+    assert.isTrue(config.poolRegistryEnabled)
+    assert.equal(config.poolRegistrySyncMs, 60000)
+    assert.equal(config.poolRegistryHistoryFrom, 800000)
+  })
+
+  it('Should fail closed on a controller that is not a usable cashaddr', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = 'not-an-address'
+
+    let threw = false
+    try {
+      await importConfig('pool-registry2')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'POOL_REGISTRY_CONTROLLER')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should require the seed fields all-or-nothing', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_SEED_ADDRESS = CONTROLLER
+
+    let threw = false
+    try {
+      await importConfig('pool-registry3')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'all-or-nothing')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should parse a complete seed epoch', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_SEED_ADDRESS = CONTROLLER
+    process.env.POOL_REGISTRY_SEED_VALID_FROM = '899000'
+    process.env.POOL_REGISTRY_SEED_SATS_PER_MB = '2500'
+
+    const config = (await importConfig('pool-registry4')).default
+
+    assert.deepEqual(config.poolRegistrySeed, {
+      address: CONTROLLER,
+      validFromHeight: 899000,
+      satsPerMb: 2500
+    })
+  })
+})

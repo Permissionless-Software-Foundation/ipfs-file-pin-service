@@ -64,6 +64,10 @@ class IpfsUseCaseMock {
     return true
   }
 
+  async getPoolRegistry () {
+    return { success: true, epochs: [] }
+  }
+
   async pinCidForTimerController() {
     return true
   }
