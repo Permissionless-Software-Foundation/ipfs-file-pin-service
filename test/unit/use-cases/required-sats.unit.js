@@ -6,9 +6,77 @@
 import { assert } from 'chai'
 
 // Local libraries
-import { requiredSats, MIN_CHARGE_BYTES } from '../../../src/use-cases/required-sats.js'
+import { requiredSats, MIN_CHARGE_BYTES, DUST_SATS } from '../../../src/use-cases/required-sats.js'
+import { requiredSats as sharedRequiredSats } from 'psffpp-payments/lib/pool-registry/index.js'
+
+// Test-only reference implementation of the pin-service's shipped rule.
+// It exists purely to prove the wrapper is behaviourally identical to the
+// pre-library implementation on the old boundary cases; production code must
+// not use it.
+function legacyRequiredSats ({ fileSizeBytes, satsPerMb }) {
+  const BYTES_PER_MB = 1000000
+  const meteredSats = Math.ceil((fileSizeBytes * satsPerMb) / BYTES_PER_MB)
+  const floorSats = Math.max(
+    Math.ceil(satsPerMb / (BYTES_PER_MB / MIN_CHARGE_BYTES)),
+    DUST_SATS
+  )
+  return Math.max(meteredSats, floorSats)
+}
 
 describe('#requiredSats', () => {
+  describe('behavioural equality with the shipped pin-service rule', () => {
+    const cases = [
+      { fileSizeBytes: 0, satsPerMb: 2000 },
+      { fileSizeBytes: 50000, satsPerMb: 2000 },
+      { fileSizeBytes: 99000, satsPerMb: 2000 },
+      { fileSizeBytes: MIN_CHARGE_BYTES, satsPerMb: 2000 },
+      { fileSizeBytes: 100000, satsPerMb: 5084 },
+      { fileSizeBytes: 50000, satsPerMb: 6000 },
+      { fileSizeBytes: 100001, satsPerMb: 6000 },
+      { fileSizeBytes: 1000000, satsPerMb: 2000 },
+      { fileSizeBytes: 1500000, satsPerMb: 3333 },
+      { fileSizeBytes: 100000000, satsPerMb: 2000 },
+      { fileSizeBytes: 1000, satsPerMb: 12345 }
+    ]
+
+    it('should return exactly the shipped-rule result on every boundary case', () => {
+      for (const input of cases) {
+        assert.equal(requiredSats(input), legacyRequiredSats(input), JSON.stringify(input))
+      }
+    })
+
+    it('should expose the same boundary constants', () => {
+      assert.equal(MIN_CHARGE_BYTES, 100000)
+      assert.equal(DUST_SATS, 546)
+    })
+  })
+
+  describe('network dust bound on top of the spec price', () => {
+    it('should demand 546 sats for 90 KB @ 2000 sats/MB where the spec alone gives 200', () => {
+      // PS010 §3.2 alone: max(ceil(90000 * 2000 / 1e6), ceil(2000 / 10))
+      //                    = max(180, 200) = 200.
+      assert.equal(
+        sharedRequiredSats({ fileSizeBytes: 90000, satsPerMb: 2000 }),
+        200
+      )
+
+      // The pin-service adds the 546-sat network bound, so it quotes 546.
+      assert.equal(
+        requiredSats({ fileSizeBytes: 90000, satsPerMb: 2000 }),
+        546
+      )
+    })
+
+    it('should keep the shared function spec-pure, with no dust term', () => {
+      // A zero-byte file still clears the 100 KB floor: max(0, 200) = 200.
+      // requiredSats() itself does not apply the 546-sat bound.
+      assert.equal(
+        sharedRequiredSats({ fileSizeBytes: 0, satsPerMb: 2000 }),
+        200
+      )
+    })
+  })
+
   describe('100 KB floor (dust-bounded)', () => {
     it('should charge the dust-bounded floor for a 50 KB file at 2000 sats/MB', () => {
       // 50 KB meters at 100 sats; the 100 KB floor is 200 sats, but the
@@ -122,9 +190,9 @@ describe('#requiredSats', () => {
       }
     })
 
-    it('should throw if satsPerMb is zero or negative', () => {
+    it('should throw if satsPerMb is negative', () => {
       try {
-        requiredSats({ fileSizeBytes: 1000, satsPerMb: 0 })
+        requiredSats({ fileSizeBytes: 1000, satsPerMb: -1 })
 
         assert.fail('Unexpected code path')
       } catch (err) {
@@ -132,14 +200,17 @@ describe('#requiredSats', () => {
       }
     })
 
-    it('should throw if satsPerMb is not a number', () => {
-      try {
-        requiredSats({ fileSizeBytes: 1000, satsPerMb: '2000' })
+    it('should clamp a zero rate to the network dust bound', () => {
+      // The shared spec formula returns 0 for a zero rate, leaving rejection
+      // policy to the caller. validatePayment() rejects a non-positive rate
+      // before pricing; the wrapper only enforces the relayable minimum.
+      assert.equal(requiredSats({ fileSizeBytes: 1000, satsPerMb: 0 }), DUST_SATS)
+    })
 
-        assert.fail('Unexpected code path')
-      } catch (err) {
-        assert.include(err.message, 'satsPerMb')
-      }
+    it('should accept a decimal-string rate, as the normative library does', () => {
+      // psffpp-payments intentionally accepts safe integers, decimal strings
+      // and BigInt. The re-export must not re-implement stricter parsing.
+      assert.equal(requiredSats({ fileSizeBytes: 1000, satsPerMb: '2000' }), 546)
     })
   })
 })

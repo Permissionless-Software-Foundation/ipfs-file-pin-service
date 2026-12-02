@@ -165,3 +165,168 @@ describe('#config BOOTSTRAP_SERVERS', () => {
     assert.deepEqual(config.bootstrapPeers, [PEER_1])
   })
 })
+
+describe('#config POOL_REGISTRY', () => {
+  const KEYS = [
+    'POOL_REGISTRY_CONTROLLER',
+    'POOL_REGISTRY_SYNC_MS',
+    'POOL_REGISTRY_MAX_STALENESS_MS',
+    'POOL_REGISTRY_HISTORY_FROM',
+    'POOL_REGISTRY_SEED_ADDRESS',
+    'POOL_REGISTRY_SEED_VALID_FROM',
+    'POOL_REGISTRY_SEED_SATS_PER_MB',
+    'ACCEPT_BCH_POOL_PAYMENT'
+  ]
+  const CONTROLLER = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
+  // The same P2PKH payload, encoded for testnet.
+  const TESTNET_CONTROLLER = 'bchtest:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9u0sut59ll'
+  let saved
+
+  before(() => {
+    saved = {}
+    for (const key of KEYS) saved[key] = process.env[key]
+  })
+
+  afterEach(() => {
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+  })
+
+  const importConfig = (tag) => import(`../../../config/env/common.js?${tag}`)
+
+  it('Should be disabled and inert when POOL_REGISTRY_CONTROLLER is unset', async () => {
+    for (const key of KEYS) delete process.env[key]
+
+    const config = (await importConfig('pool-registry0')).default
+
+    assert.isNull(config.poolRegistryController)
+    assert.isFalse(config.poolRegistryEnabled)
+    assert.equal(config.poolRegistrySyncMs, 300000)
+    assert.equal(config.poolRegistryMaxStalenessMs, 900000)
+    assert.equal(config.poolRegistryHistoryFrom, 0)
+    assert.isNull(config.poolRegistrySeed)
+    assert.isTrue(config.acceptBchPoolPayment)
+  })
+
+  it('Should enable the registry for a valid controller', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = CONTROLLER
+    process.env.POOL_REGISTRY_SYNC_MS = '60000'
+    process.env.POOL_REGISTRY_HISTORY_FROM = '800000'
+
+    const config = (await importConfig('pool-registry1')).default
+
+    assert.equal(config.poolRegistryController, CONTROLLER)
+    assert.isTrue(config.poolRegistryEnabled)
+    assert.equal(config.poolRegistrySyncMs, 60000)
+    assert.equal(config.poolRegistryMaxStalenessMs, 180000)
+    assert.equal(config.poolRegistryHistoryFrom, 800000)
+  })
+
+  it('Should allow pool payments to be disabled without disabling the registry', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = CONTROLLER
+    process.env.ACCEPT_BCH_POOL_PAYMENT = 'false'
+
+    const config = (await importConfig('pool-registry-payments-off')).default
+
+    assert.equal(config.poolRegistryController, CONTROLLER)
+    assert.isTrue(config.poolRegistryEnabled)
+    assert.isFalse(config.acceptBchPoolPayment)
+    assert.isTrue(config.acceptBchPayment)
+  })
+
+  it('Should reject a zero refresh interval', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = CONTROLLER
+    process.env.POOL_REGISTRY_SYNC_MS = '0'
+
+    let threw = false
+    try {
+      await importConfig('pool-registry-sync0')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'POOL_REGISTRY_SYNC_MS')
+      assert.include(err.message, 'positive')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should accept an explicit maximum staleness bound', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = CONTROLLER
+    process.env.POOL_REGISTRY_MAX_STALENESS_MS = '120000'
+
+    const config = (await importConfig('pool-registry-staleness')).default
+
+    assert.equal(config.poolRegistryMaxStalenessMs, 120000)
+  })
+
+  it('Should fail closed on a controller that is not a usable cashaddr', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = 'not-an-address'
+
+    let threw = false
+    try {
+      await importConfig('pool-registry2')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'POOL_REGISTRY_CONTROLLER')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should refuse to start with a bchtest: controller (mainnet only)', async () => {
+    // The controller is auth material: a testnet address with the same 20-byte
+    // hash derives the same P2PKH locking script, so it must be refused at
+    // startup rather than accepted and compared.
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = TESTNET_CONTROLLER
+
+    let threw = false
+    try {
+      await importConfig('pool-registry-mainnet-only')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'POOL_REGISTRY_CONTROLLER')
+      assert.include(err.message, 'mainnet')
+      assert.include(err.message, 'bchtest')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should require the seed fields all-or-nothing', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_SEED_ADDRESS = CONTROLLER
+
+    let threw = false
+    try {
+      await importConfig('pool-registry3')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'all-or-nothing')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should parse a complete seed epoch', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_SEED_ADDRESS = CONTROLLER
+    process.env.POOL_REGISTRY_SEED_VALID_FROM = '899000'
+    process.env.POOL_REGISTRY_SEED_SATS_PER_MB = '2500'
+
+    const config = (await importConfig('pool-registry4')).default
+
+    assert.deepEqual(config.poolRegistrySeed, {
+      address: CONTROLLER,
+      validFromHeight: 899000,
+      satsPerMb: 2500
+    })
+  })
+})

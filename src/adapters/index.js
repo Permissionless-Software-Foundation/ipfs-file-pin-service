@@ -19,6 +19,7 @@ import FullStackJWT from './fullstack-jwt.js'
 import config from '../../config/index.js'
 import WritePrice from './write-price.js'
 import Wallet from './wallet.adapter.js'
+import PoolRegistry from './pool-registry.js'
 
 class Adapters {
   constructor (localConfig = {}) {
@@ -33,6 +34,9 @@ class Adapters {
     this.config = config
     this.wallet = new Wallet(localConfig)
     this.writePrice = new WritePrice()
+    // Opt-in PS010 pool registry. The wallet is attached in start(), once the
+    // service wallet exists; with POOL_REGISTRY_CONTROLLER unset this is inert.
+    this.poolRegistry = new PoolRegistry({ config: this.config })
 
     // Get a valid JWT API key and instance bch-js.
     this.fullStackJwt = new FullStackJWT(config)
@@ -55,6 +59,11 @@ class Adapters {
       console.log('\nCreating default startup wallet. This wallet may be overwritten.')
       await this.wallet.instanceWalletWithoutInitialization({}, { apiToken })
       this.bchjs = this.wallet.bchWallet.bchjs
+
+      // The registry reads authority history through the same wallet stack the
+      // service already uses for getTxData(). No new blockchain client.
+      this.poolRegistry.wallet = this.wallet.bchWallet
+      await this.poolRegistry.start()
 
       // Start the IPFS node.
       // Do not start these adapters if this is an e2e test.

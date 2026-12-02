@@ -19,6 +19,9 @@
 
 /* eslint  no-unneeded-ternary:0 */
 
+// Local libraries
+import { normalizeAddress, normalizeMainnetAddress } from '../../src/use-cases/bch-payment.js'
+
 // Hack to get __dirname back.
 // https://blog.logrocket.com/alternatives-dirname-node-js-es-modules/
 import * as url from 'url'
@@ -62,6 +65,107 @@ function parseBootstrapPeers () {
 
   return peers
 }
+
+// Parse an optional non-negative integer environment variable. Throws at
+// startup, where an operator can fix it, rather than failing open at runtime.
+function parseNonNegativeInt (name, raw, defaultValue) {
+  if (raw === undefined || raw === null || raw === '') return defaultValue
+
+  const value = Number(raw)
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`${name} must be a non-negative safe integer. Received: ${raw}`)
+  }
+
+  return value
+}
+
+// A registry refresh interval of zero would make the adapter hammer the wallet
+// and would also collapse the default staleness bound to zero. Reject it at
+// startup rather than letting the service fail open/closed unpredictably.
+function parsePositiveInt (name, raw, defaultValue) {
+  const value = parseNonNegativeInt(name, raw, defaultValue)
+
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${name} must be a positive safe integer. Received: ${raw}`)
+  }
+
+  return value
+}
+
+// The pool-registry controller is an interim bootstrap authority. If it is set
+// but is not a usable cashaddr, refuse to start: silently falling back to the
+// static Phase-1 payout address would let an operator believe the registry is
+// active when it is not.
+//
+// The controller must also be a MAINNET (bitcoincash:) address, and this is
+// enforced here, at startup, rather than left to the adapter. The auth proof in
+// PoolRegistry._isAuthorised() compares the announcement's first-input prevout
+// script against the P2PKH script derived from this address; a bchtest:/bchreg:
+// address with the same 20-byte hash derives the *identical* locking script, so
+// a testnet-encoded controller would satisfy the proof. This service is
+// mainnet-only (Chris, 2026-12-01), so such a controller is refused outright.
+function parsePoolRegistryController (raw) {
+  if (!raw) return null
+
+  try {
+    normalizeMainnetAddress(raw)
+  } catch (err) {
+    throw new Error(`POOL_REGISTRY_CONTROLLER must be a mainnet-only (bitcoincash:) P2PKH address (${err.message}). Refusing to start with the pool registry enabled.`)
+  }
+
+  return raw
+}
+
+// The seed epoch is an all-or-nothing ops bootstrap. It is used only when Mongo
+// has no registry epochs at all, and is superseded by the first successful
+// on-chain sync.
+function parsePoolRegistrySeed () {
+  const address = process.env.POOL_REGISTRY_SEED_ADDRESS
+  const validFromRaw = process.env.POOL_REGISTRY_SEED_VALID_FROM
+  const satsPerMbRaw = process.env.POOL_REGISTRY_SEED_SATS_PER_MB
+
+  const provided = [address, validFromRaw, satsPerMbRaw]
+    .filter(value => value !== undefined && value !== null && value !== '')
+
+  if (provided.length === 0) return null
+  if (provided.length !== 3) {
+    throw new Error('POOL_REGISTRY_SEED_ADDRESS, POOL_REGISTRY_SEED_VALID_FROM and POOL_REGISTRY_SEED_SATS_PER_MB must be set together (all-or-nothing).')
+  }
+
+  try {
+    normalizeAddress(address)
+  } catch (err) {
+    throw new Error(`POOL_REGISTRY_SEED_ADDRESS is not a usable BCH cashaddr (${err.message}).`)
+  }
+
+  const validFromHeight = parseNonNegativeInt('POOL_REGISTRY_SEED_VALID_FROM', validFromRaw)
+  const satsPerMb = parseNonNegativeInt('POOL_REGISTRY_SEED_SATS_PER_MB', satsPerMbRaw)
+
+  if (satsPerMb <= 0) {
+    throw new Error('POOL_REGISTRY_SEED_SATS_PER_MB must be greater than zero.')
+  }
+
+  return { address, validFromHeight, satsPerMb }
+}
+
+const poolRegistryController = parsePoolRegistryController(process.env.POOL_REGISTRY_CONTROLLER)
+
+// How often the authority address history is refreshed. A zero interval would
+// busy-loop the wallet, so it is rejected at startup.
+const poolRegistrySyncMs = parsePositiveInt(
+  'POOL_REGISTRY_SYNC_MS',
+  process.env.POOL_REGISTRY_SYNC_MS,
+  300000
+)
+
+// Validation may use the last successful sync for at most this long. Beyond it
+// the registry is stale and claims fail closed (distinct F10 reason) until a
+// later sync succeeds. Default: three refresh intervals.
+const poolRegistryMaxStalenessMs = parsePositiveInt(
+  'POOL_REGISTRY_MAX_STALENESS_MS',
+  process.env.POOL_REGISTRY_MAX_STALENESS_MS,
+  poolRegistrySyncMs * 3
+)
 
 export default {
   // Configure TCP port.
@@ -210,6 +314,42 @@ export default {
   acceptBchPayment: process.env.ACCEPT_BCH_PAYMENT
     ? process.env.ACCEPT_BCH_PAYMENT !== 'false'
     : true,
+
+  // Accept pool-tier (registry) BCH claims. Set ACCEPT_BCH_POOL_PAYMENT=false
+  // to keep syncing and serving the registry for inspection (including the
+  // current epoch from GET /ipfs/payment-address) while validating claims with
+  // the Phase-1 static payoutAddress/satsPerMb. Payments to a registry pool
+  // address are then rejected with a distinct reason.
+  acceptBchPoolPayment: process.env.ACCEPT_BCH_POOL_PAYMENT
+    ? process.env.ACCEPT_BCH_POOL_PAYMENT !== 'false'
+    : true,
+
+  // Optional pool registry (PS010 infra-changes deliverable #4). The registry
+  // is opt-in: when POOL_REGISTRY_CONTROLLER is unset, the static Phase-1
+  // payoutAddress/satsPerMb above remain the only payment source of truth.
+  //
+  // The controller is the interim bootstrap authority: only a PSP1
+  // announcement whose first input's prevout pays it is accepted. Long-term
+  // this is replaced by PS009 v2 council approval verification.
+  poolRegistryController,
+  poolRegistryEnabled: !!poolRegistryController,
+
+  // How often the authority address history is refreshed. Default: 5 minutes.
+  poolRegistrySyncMs,
+
+  // Reject claims when the last successful sync is older than this. Default:
+  // 3 x poolRegistrySyncMs. The validation path never trusts an unbounded cache.
+  poolRegistryMaxStalenessMs,
+
+  // Block-height floor when paging authority history. Default 0 (all history).
+  poolRegistryHistoryFrom: parseNonNegativeInt(
+    'POOL_REGISTRY_HISTORY_FROM',
+    process.env.POOL_REGISTRY_HISTORY_FROM,
+    0
+  ),
+
+  // Optional synthetic genesis epoch, used only when Mongo has no epochs.
+  poolRegistrySeed: parsePoolRegistrySeed(),
 
   // domainName: 'https://pin.fullstack.cash'
   domainName: process.env.DOMAIN_NAME ? process.env.DOMAIN_NAME : 'http://localhost:5031',

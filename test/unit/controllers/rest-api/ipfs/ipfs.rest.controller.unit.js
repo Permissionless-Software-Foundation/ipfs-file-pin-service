@@ -209,6 +209,31 @@ describe('#IPFS REST API', () => {
     })
   })
 
+  describe('#GET /pool-registry', () => {
+    it('should return the epoch list from the use case', async () => {
+      const epochs = [{ registryTxid: 'aa'.repeat(32), poolAddress: 'bitcoincash:pzypdf3wv89zy75mvjj4aetn63nq8sc3cufmnkzzjq', validFromHeight: 900000, satsPerMb: 2000 }]
+      sandbox.stub(uut.useCases.ipfs, 'getPoolRegistry').resolves({ success: true, epochs })
+
+      await uut.getPoolRegistry(ctx)
+
+      assert.equal(ctx.body.success, true)
+      assert.deepEqual(ctx.body.epochs, epochs)
+    })
+
+    it('should return 422 status on biz logic error', async () => {
+      try {
+        sandbox.stub(uut.useCases.ipfs, 'getPoolRegistry').rejects(new Error('test error'))
+
+        await uut.getPoolRegistry(ctx)
+
+        assert.fail('Unexpected result')
+      } catch (err) {
+        assert.equal(err.status, 422)
+        assert.include(err.message, 'test error')
+      }
+    })
+  })
+
   describe('#POST /pin-claim', () => {
     it('should return 422 status on biz logic error', async () => {
       try {

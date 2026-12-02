@@ -6,8 +6,12 @@
   - `proofOfBurnTxid` is the payment txid (field name retained for wire and DB
     stability, PS010 §5.2, §7.5); it does not name a proof of burn.
   - `pobTxDetails` keeps its historical name and holds the payment TX data.
-  - `paymentKind` is 'bch-payment' for every new record.
+  - `paymentKind` is 'bch-payment' for Phase-1 records and 'bch-pool' for
+    registry-tier records.
   - `satsPaid` is the satoshis paid to `payoutAddress` by that TX.
+  - Registry-tier records also carry the resolved epoch provenance:
+    `registryTxid`, `epochValidFromHeight` and the epoch rate (`epochSatsPerMb`)
+    used at intake, so retries never re-resolve or re-price the claim.
   No PSF-token fields are written for new records (PS010 §8.2).
 */
 
@@ -22,6 +26,9 @@ class Pin {
       paymentKind,
       satsPaid,
       payoutAddress,
+      registryTxid,
+      epochValidFromHeight,
+      epochSatsPerMb,
       filename,
       address
     } = inObj
@@ -66,6 +73,15 @@ class Pin {
       validClaim: null,
       dataPinned: false,
       recordTime
+    }
+
+    // Optional registry-tier provenance. Omitted entirely for Phase-1 records.
+    if (registryTxid) pinData.registryTxid = registryTxid
+    if (epochValidFromHeight !== undefined && epochValidFromHeight !== null) {
+      pinData.epochValidFromHeight = epochValidFromHeight
+    }
+    if (epochSatsPerMb !== undefined && epochSatsPerMb !== null) {
+      pinData.epochSatsPerMb = epochSatsPerMb
     }
 
     return pinData
