@@ -449,6 +449,71 @@ describe('#FilePinRPC', () => {
       assert.isTrue(getPinStatusStub.calledOnceWith({ cid: pinStatus.cid }))
     })
 
+    it('should unwrap a Mongoose document with toObject() before spreading (M-1)', async () => {
+      const cid = 'bafkreixxyz'
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinStatus',
+            cid
+          }
+        }
+      }
+      const proofOfBurnTxid =
+        'be4b63156c93f58ed311d403d9f756deda9abbc81d0fef8fbe5d769538b4261c'
+      const record = {
+        cid,
+        proofOfBurnTxid,
+        filename: 'a.txt'
+      }
+      // A Mongoose document exposes its fields via toObject(); spreading the
+      // document directly yields an empty object, because the field data is
+      // not own-enumerable.
+      const mongooseLikeDoc = {
+        _doc: record,
+        toObject () {
+          return record
+        }
+      }
+      sandbox
+        .stub(uut.useCases.ipfs, 'getPinStatus')
+        .resolves(mongooseLikeDoc)
+
+      const result = await uut.getPinStatus(rpcData)
+
+      // Mirror the JSON-RPC wire format.
+      const wire = JSON.parse(JSON.stringify(result))
+
+      assert.equal(wire.cid, cid)
+      assert.equal(wire.proofOfBurnTxid, proofOfBurnTxid)
+      assert.equal(wire.filename, 'a.txt')
+      assert.equal(wire.success, true)
+      assert.equal(wire.status, 200)
+      assert.equal(wire.endpoint, 'getPinStatus')
+    })
+
+    it('should return no cid when the use case returns null', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinStatus',
+            cid: 'bafybeied3zdwdiro7fqytyha2yfband4lwcrtozmf6shynylt3kexh26dq'
+          }
+        }
+      }
+      sandbox.stub(uut.useCases.ipfs, 'getPinStatus').resolves(null)
+
+      const result = await uut.getPinStatus(rpcData)
+
+      assert.deepEqual(result, {
+        success: true,
+        status: 200,
+        endpoint: 'getPinStatus',
+        message: 'pin status and other metadata for a given CID'
+      })
+      assert.notProperty(result, 'cid')
+    })
+
     it('should return no cid when the CID has no pin record', async () => {
       const rpcData = {
         payload: {

@@ -275,8 +275,14 @@ class FilePinRPC {
 
       const pinStatus = await this.useCases.ipfs.getPinStatus({ cid })
 
+      // Convert a Mongoose document to a plain object before spreading.
+      // ({...doc} on a Mongoose doc is empty; toObject() exposes the fields.)
+      const pinPlain = pinStatus && typeof pinStatus.toObject === 'function'
+        ? pinStatus.toObject()
+        : pinStatus
+
       return {
-        ...pinStatus,
+        ...pinPlain,
         endpoint: 'getPinStatus',
         success: true,
         status: 200,
