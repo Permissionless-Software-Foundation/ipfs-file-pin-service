@@ -32,6 +32,8 @@ class FilePinRPC {
     this.getFileMetadata = this.getFileMetadata.bind(this)
     this.getPins = this.getPins.bind(this)
     this.pinClaim = this.pinClaim.bind(this)
+    this.getPaymentAddress = this.getPaymentAddress.bind(this)
+    this.getPinStatus = this.getPinStatus.bind(this)
   }
 
   // This is the top-level router for this library.
@@ -56,6 +58,10 @@ class FilePinRPC {
           return await this.getPins(rpcData)
         case 'pinClaim':
           return await this.pinClaim(rpcData)
+        case 'getPaymentAddress':
+          return await this.getPaymentAddress(rpcData)
+        case 'getPinStatus':
+          return await this.getPinStatus(rpcData)
       }
     } catch (err) {
       console.error('Error in FilePinRPC/rpcRouter(): ', err)
@@ -202,6 +208,90 @@ class FilePinRPC {
         status: 422,
         message: err.message,
         endpoint: 'pinClaim'
+      }
+    }
+  }
+
+  /**
+   * @api {JSON} /getPaymentAddress Get the BCH pin quote
+   * @apiPermission public
+   * @apiName GetPaymentAddress
+   * @apiGroup JSON File Pin
+   *
+   * @apiExample Example usage:
+   * {"jsonrpc":"2.0","id":"123","method":"file-pin","params":{ "endpoint": "getPaymentAddress" }}
+   *
+   * @apiParam {string} endpoint      (required)
+   *
+   */
+  // Return the BCH address and sats-per-MB rate a client must pay for a pin.
+  // The quote fields are returned at the top level, so a consumer can relay the
+  // document untouched. With the pool registry enabled, validFromHeight and
+  // registryTxid are included as well.
+  async getPaymentAddress (rpcData) {
+    try {
+      const paymentAddress = await this.useCases.ipfs.getPaymentAddress()
+
+      return {
+        ...paymentAddress,
+        endpoint: 'getPaymentAddress',
+        success: true,
+        status: 200,
+        message: 'BCH payment address and sats-per-MB rate to pay for a pin'
+      }
+    } catch (err) {
+      console.error('Error in getPaymentAddress(): ', err)
+      // throw err
+
+      // Return an error response. Preserve meaningful statuses (e.g. 503 when
+      // payments are disabled) so a relaying consumer can pass them through.
+      return {
+        success: false,
+        status: err.status || 422,
+        message: err.message,
+        endpoint: 'getPaymentAddress'
+      }
+    }
+  }
+
+  /**
+   * @api {JSON} /getPinStatus Get the pin status of a CID
+   * @apiPermission public
+   * @apiName GetPinStatus
+   * @apiGroup JSON File Pin
+   *
+   * @apiExample Example usage:
+   * {"jsonrpc":"2.0","id":"123","method":"file-pin","params":{ "endpoint": "getPinStatus", "cid": "bafybeied3zdwdiro7fqytyha2yfband4lwcrtozmf6shynylt3kexh26dq" }}
+   *
+   * @apiParam {String} cid       (required)
+   * @apiParam {string} endpoint      (required)
+   *
+   */
+  // Return the pin record for a CID. The record fields are returned at the top
+  // level, so a consumer can relay the document untouched.
+  async getPinStatus (rpcData) {
+    try {
+      const { cid } = rpcData.payload.params
+
+      const pinStatus = await this.useCases.ipfs.getPinStatus({ cid })
+
+      return {
+        ...pinStatus,
+        endpoint: 'getPinStatus',
+        success: true,
+        status: 200,
+        message: 'pin status and other metadata for a given CID'
+      }
+    } catch (err) {
+      console.error('Error in getPinStatus(): ', err)
+      // throw err
+
+      // Return an error response
+      return {
+        success: false,
+        status: 422,
+        message: err.message,
+        endpoint: 'getPinStatus'
       }
     }
   }

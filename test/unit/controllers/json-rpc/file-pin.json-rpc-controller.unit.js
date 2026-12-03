@@ -91,6 +91,31 @@ describe('#FilePinRPC', () => {
       const result = await uut.filePinRouter(rpcData)
       assert.isTrue(result)
     })
+    it('should route the call to the getPaymentAddress endpoint', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPaymentAddress'
+          }
+        }
+      }
+      sandbox.stub(uut, 'getPaymentAddress').resolves(true)
+      const result = await uut.filePinRouter(rpcData)
+      assert.isTrue(result)
+    })
+    it('should route the call to the getPinStatus endpoint', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinStatus',
+            cid: 'bafybeied3zdwdiro7fqytyha2yfband4lwcrtozmf6shynylt3kexh26dq'
+          }
+        }
+      }
+      sandbox.stub(uut, 'getPinStatus').resolves(true)
+      const result = await uut.filePinRouter(rpcData)
+      assert.isTrue(result)
+    })
     it('should handle error', async () => {
       const rpcData = {
         payload: {
@@ -315,6 +340,151 @@ describe('#FilePinRPC', () => {
       assert.equal(result.status, 422)
       assert.equal(result.message, 'pin claim error')
       assert.equal(result.endpoint, 'pinClaim')
+    })
+  })
+
+  describe('#getPaymentAddress', () => {
+    it('should return the pin quote', async () => {
+      const rpcData = { payload: { params: { endpoint: 'getPaymentAddress' } } }
+      const quote = {
+        address: 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr',
+        satsPerMb: 2000
+      }
+      sandbox.stub(uut.useCases.ipfs, 'getPaymentAddress').resolves(quote)
+
+      const result = await uut.getPaymentAddress(rpcData)
+
+      assert.equal(result.success, true)
+      assert.equal(result.status, 200)
+      assert.equal(result.endpoint, 'getPaymentAddress')
+      assert.equal(result.message, 'BCH payment address and sats-per-MB rate to pay for a pin')
+      // The quote fields must be at the top level, so a consumer can relay the
+      // document untouched.
+      assert.equal(result.address, quote.address)
+      assert.equal(result.satsPerMb, quote.satsPerMb)
+    })
+
+    it('should return the registry epoch fields when the pool registry is enabled', async () => {
+      const rpcData = { payload: { params: { endpoint: 'getPaymentAddress' } } }
+      const quote = {
+        address: 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr',
+        satsPerMb: 2000,
+        validFromHeight: 812345,
+        registryTxid: 'registry txid'
+      }
+      sandbox.stub(uut.useCases.ipfs, 'getPaymentAddress').resolves(quote)
+
+      const result = await uut.getPaymentAddress(rpcData)
+
+      assert.equal(result.address, quote.address)
+      assert.equal(result.satsPerMb, quote.satsPerMb)
+      assert.equal(result.validFromHeight, quote.validFromHeight)
+      assert.equal(result.registryTxid, quote.registryTxid)
+    })
+
+    it('should handle error', async () => {
+      const rpcData = { payload: { params: { endpoint: 'getPaymentAddress' } } }
+      sandbox.stub(uut.useCases.ipfs, 'getPaymentAddress').throws(new Error('getPaymentAddress error'))
+
+      const result = await uut.getPaymentAddress(rpcData)
+
+      assert.equal(result.success, false)
+      assert.equal(result.status, 422)
+      assert.equal(result.message, 'getPaymentAddress error')
+      assert.equal(result.endpoint, 'getPaymentAddress')
+    })
+
+    it('should preserve a meaningful error status', async () => {
+      const rpcData = { payload: { params: { endpoint: 'getPaymentAddress' } } }
+      const err = new Error('BCH payments are disabled (ACCEPT_BCH_PAYMENT=false).')
+      err.status = 503
+      sandbox.stub(uut.useCases.ipfs, 'getPaymentAddress').throws(err)
+
+      const result = await uut.getPaymentAddress(rpcData)
+
+      assert.equal(result.success, false)
+      assert.equal(result.status, 503)
+      assert.equal(result.endpoint, 'getPaymentAddress')
+    })
+  })
+
+  describe('#getPinStatus', () => {
+    it('should return the pin status record', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinStatus',
+            cid: 'bafybeied3zdwdiro7fqytyha2yfband4lwcrtozmf6shynylt3kexh26dq'
+          }
+        }
+      }
+      const pinStatus = {
+        proofOfBurnTxid: 'proofOfBurnTxid',
+        cid: rpcData.payload.params.cid,
+        filename: 'filename',
+        claimTxid: 'claimTxid',
+        validClaim: true,
+        dataPinned: true,
+        fileSize: 100,
+        payoutAddress: 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr',
+        satsPaid: 2000
+      }
+      const getPinStatusStub = sandbox
+        .stub(uut.useCases.ipfs, 'getPinStatus')
+        .resolves(pinStatus)
+
+      const result = await uut.getPinStatus(rpcData)
+
+      assert.equal(result.success, true)
+      assert.equal(result.status, 200)
+      assert.equal(result.endpoint, 'getPinStatus')
+      assert.equal(result.message, 'pin status and other metadata for a given CID')
+      // The record fields must be at the top level, so a consumer can relay the
+      // document untouched.
+      assert.equal(result.cid, pinStatus.cid)
+      assert.equal(result.proofOfBurnTxid, pinStatus.proofOfBurnTxid)
+      assert.equal(result.validClaim, true)
+      assert.equal(result.dataPinned, true)
+      assert.equal(result.satsPaid, pinStatus.satsPaid)
+      assert.isTrue(getPinStatusStub.calledOnceWith({ cid: pinStatus.cid }))
+    })
+
+    it('should return no cid when the CID has no pin record', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinStatus',
+            cid: 'bafybeied3zdwdiro7fqytyha2yfband4lwcrtozmf6shynylt3kexh26dq'
+          }
+        }
+      }
+      sandbox.stub(uut.useCases.ipfs, 'getPinStatus').resolves(undefined)
+
+      const result = await uut.getPinStatus(rpcData)
+
+      assert.equal(result.success, true)
+      assert.equal(result.status, 200)
+      assert.equal(result.endpoint, 'getPinStatus')
+      assert.notProperty(result, 'cid')
+    })
+
+    it('should handle error', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinStatus',
+            cid: 'bafybeied3zdwdiro7fqytyha2yfband4lwcrtozmf6shynylt3kexh26dq'
+          }
+        }
+      }
+      sandbox.stub(uut.useCases.ipfs, 'getPinStatus').throws(new Error('getPinStatus error'))
+
+      const result = await uut.getPinStatus(rpcData)
+
+      assert.equal(result.success, false)
+      assert.equal(result.status, 422)
+      assert.equal(result.message, 'getPinStatus error')
+      assert.equal(result.endpoint, 'getPinStatus')
     })
   })
 })
