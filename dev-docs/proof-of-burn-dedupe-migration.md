@@ -43,6 +43,22 @@ unpinned record survives. The dry run prints a `WARNING` line and a
 untouched - only the DB row goes away - but the surviving row then makes no
 claim about the bytes being pinned. Review that list before applying.
 
+## After `--apply`: Helia pins outlive deleted rows
+
+Deleting a `pinnedDeletes` record does **not** unpin the CID from Helia. The
+bytes stay in the blockstore and continue to be served (the gateway/download
+path still reads them when the bytes are reachable), but
+`/ipfs/pin-status/:cid` and the JSON-RPC `getPinStatus` return no document /
+404 because the DB row is gone. This is acceptable: a later paid claim for the
+same CID re-registers it, and the new record re-enters the validation/pin path.
+
+**Keep the `pinnedDeletes` list.** Do not treat it as a throwaway warning and
+do not discard the dry-run/apply output after the migration. Those CIDs have
+on-chain claim history but no DB row afterwards, so the list is the only
+reconciliation artifact for "claimed on chain, row deleted by F9". Store it
+with the migration record (ticket, run log, or the ops notes). The 404s are
+expected state, not evidence that the migration went wrong.
+
 ## Usage
 
 Dry run (default; prints every group, writes nothing):
@@ -97,9 +113,9 @@ production. Deletions are not reversible; re-running the script is idempotent
 }
 ```
 
-- `collation.strength: 2` is case-insensitive and matches F9's
-  `{ $regex: '^<txid>$', $options: 'i' }` comparison, without folding
-  unrelated characters together.
+- `collation.strength: 2` is case-insensitive and matches F9's collated exact
+  `findOne({ proofOfBurnTxid })` lookup, without folding unrelated characters
+  together.
 - `partialFilterExpression` is required: a plain unique index treats every
   missing/`null` value as the same value, so it would refuse to build on any
   collection holding more than one legacy record without a payment txid. The
@@ -109,6 +125,13 @@ production. Deletions are not reversible; re-running the script is idempotent
   `autoIndex` would try to build a unique index during startup on a dirty DB,
   and a plain non-unique `proofOfBurnTxid_1` index would collide with this
   migration's index and make every `--apply` run stop with a conflict error.
+
+Once the index is live, the app is race-safe: `processPinClaim()` normalizes the
+payment txid (`trim().toLowerCase()`) and keeps its pre-check as the first layer
+for index-less deployments. Two concurrent claims for the same NEW payment both
+pass that read; the store then rejects the second insert with E11000, which the
+claim path converts into the same F9 soft rejection (different CID) or an
+idempotent success (same CID). Clients never see the raw Mongo error.
 
 ### Verification
 
@@ -131,12 +154,12 @@ db.pins.aggregate([
 - **Whitespace-padded txids** (`' aa.. '` vs `'aa..'`) are deduped together but
   would not collide in the index. F9's shape check requires a 64-char hex txid,
   so this should not exist in practice.
-- **Case-insensitive index, case-sensitive queries.** The unique index enforces
-  uniqueness, but a query only uses it as an index when it specifies the same
-  collation. F9's `$regex` / `$options: 'i'` lookup cannot use it for an index
-  scan. That is a performance note only, not a correctness one - after this
-  migration there is at most one record per txid (modulo case), so F9's exact
-  lookup finds it.
+- **Case-insensitive index.** The unique index enforces uniqueness under
+  en/strength-2 collation. F9's claim lookup sends the same collation on its
+  exact `findOne`, so it is case-insensitive and can use the index once this
+  migration creates it. Before the index exists the query is still correct
+  (MongoDB applies the collation to the comparison); it is just a collection
+  scan.
 - **`proofOfBurnTxid` is a frozen key name.** It holds the BCH payment txid
   (PS010 §5.2/§7.5); the name is retained for wire and DB compatibility.
 - `dev-docs/pin-claim-processing.md` still lists F9 as "not applicable yet
