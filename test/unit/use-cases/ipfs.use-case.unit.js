@@ -288,7 +288,7 @@ describe('#ipfs-use-case', () => {
 
     it('should report if CID already has a valid claim awaiting download', async () => {
       stubTxData()
-      sandbox.stub(uut.adapters.localdb.Pins, 'findOne').resolves({ validClaim: true, dataPinned: false })
+      sandbox.stub(uut.adapters.localdb.Pins, 'findOne').resolves({ cid: inObj.cid, validClaim: true, dataPinned: false })
       sandbox.stub(uut, 'pinCid').resolves()
       sandbox.stub(uut, 'handleRenewal').resolves(true)
 
@@ -300,7 +300,7 @@ describe('#ipfs-use-case', () => {
 
     it('should report if CID already has a valid claim and is pinned', async () => {
       stubTxData()
-      sandbox.stub(uut.adapters.localdb.Pins, 'findOne').resolves({ validClaim: true, dataPinned: true })
+      sandbox.stub(uut.adapters.localdb.Pins, 'findOne').resolves({ cid: inObj.cid, validClaim: true, dataPinned: true })
       sandbox.stub(uut, 'pinCid').resolves()
       sandbox.stub(uut, 'handleRenewal').resolves(true)
 
@@ -345,7 +345,7 @@ describe('#ipfs-use-case', () => {
       sandbox.stub(uut, 'pinCid').resolves()
       sandbox.stub(uut, 'handleRenewal').resolves(true)
 
-      const dbModel = { validClaim: null, dataPinned: false, save: sandbox.stub().resolves(true) }
+      const dbModel = { cid: inObj.cid, validClaim: null, dataPinned: false, save: sandbox.stub().resolves(true) }
       sandbox.stub(uut.adapters.localdb.Pins, 'findOne').resolves(dbModel)
 
       const result = await uut.processPinClaim(inObj)
@@ -365,6 +365,7 @@ describe('#ipfs-use-case', () => {
       const priorPaymentTxid = 'aa'.repeat(32)
       const olderPaymentTxid = 'bb'.repeat(32)
       const dbModel = {
+        cid: inObj.cid,
         validClaim: null,
         dataPinned: false,
         proofOfBurnTxid: priorPaymentTxid,
@@ -388,6 +389,7 @@ describe('#ipfs-use-case', () => {
 
       const priorPaymentTxid = 'cc'.repeat(32)
       const dbModel = {
+        cid: inObj.cid,
         validClaim: false,
         dataPinned: false,
         proofOfBurnTxid: priorPaymentTxid,
@@ -398,6 +400,137 @@ describe('#ipfs-use-case', () => {
       await uut.processPinClaim(inObj)
 
       assert.deepEqual(dbModel.pobTxids, [priorPaymentTxid])
+    })
+
+    describe('#payment txid reuse (F9)', () => {
+      const CID_A = inObj.cid
+      const CID_B = 'bafybeibnmm4t6vw7xw5v6wv6wv6wv6wv6wv6wv6wv6wv6wv6wv6wv6wv'
+      const CLAIM_A = 'ee'.repeat(32)
+      const CLAIM_B = 'ff'.repeat(32)
+      const CLAIM_A_RENEWAL = '11'.repeat(32)
+      const payment = mockDataLib.paymentValidTxDetails
+      const paymentTxid = payment.txid
+
+      // Minimal in-memory stand-in for the Mongoose Pins model. It mirrors the
+      // two lookups processPinClaim() performs: one by payment txid, one by CID.
+      function makePinsMock (store) {
+        return class PinsMock {
+          constructor (data) {
+            Object.assign(this, data)
+            if (!Array.isArray(this.claimTxids)) this.claimTxids = []
+            if (!Array.isArray(this.pobTxids)) this.pobTxids = []
+            this.save = sandbox.stub().resolves(this)
+            store.push(this)
+          }
+
+          static async findOne (query) {
+            return store.find(record => {
+              if (typeof query.cid === 'string') return record.cid === query.cid
+              if (typeof query.proofOfBurnTxid === 'string') {
+                return record.proofOfBurnTxid === query.proofOfBurnTxid
+              }
+              if (query.proofOfBurnTxid && query.proofOfBurnTxid.$regex) {
+                const re = new RegExp(query.proofOfBurnTxid.$regex, query.proofOfBurnTxid.$options || '')
+                return record.proofOfBurnTxid && re.test(record.proofOfBurnTxid)
+              }
+              return false
+            }) || null
+          }
+        }
+      }
+
+      // Answer the wallet's TX fetches by txid: the payment TX first, then the
+      // claim TX requested by each call to processPinClaim().
+      function stubWallet (claimsByTxid) {
+        sandbox.stub(uut.wallet.bchjs.Util, 'sleep').resolves()
+        sandbox.stub(uut.wallet, 'getTxData').callsFake(async ([txid]) => {
+          if (txid.toLowerCase() === paymentTxid.toLowerCase()) return [payment]
+          const claim = claimsByTxid[txid]
+          return claim ? [claim] : []
+        })
+        sandbox.stub(uut, 'pinCid').resolves()
+      }
+
+      function claim (cid, claimTxid) {
+        return makeClaimTxDetails({ paymentTxid, claimTxid, cid })
+      }
+
+      it('should let the first CID claim a payment, reject a second CID reusing it, and still allow the first CID to renew', async () => {
+        stubWallet({
+          [CLAIM_A]: claim(CID_A, CLAIM_A),
+          [CLAIM_B]: claim(CID_B, CLAIM_B),
+          [CLAIM_A_RENEWAL]: claim(CID_A, CLAIM_A_RENEWAL)
+        })
+
+        const store = []
+        const origPins = uut.adapters.localdb.Pins
+        uut.adapters.localdb.Pins = makePinsMock(store)
+
+        try {
+          // 1. The first CID claims the payment.
+          const first = await uut.processPinClaim({ ...inObj, cid: CID_A, claimTxid: CLAIM_A })
+          assert.equal(first.success, true)
+          assert.include(first.details, 'Pinned new file')
+          assert.lengthOf(store, 1)
+          assert.equal(store[0].cid, CID_A)
+          assert.equal(store[0].proofOfBurnTxid, paymentTxid)
+
+          // 2. A different CID reusing the same payment txid is rejected. It is
+          // a soft rejection, not a thrown error, and never creates a record.
+          const reused = await uut.processPinClaim({ ...inObj, cid: CID_B, claimTxid: CLAIM_B })
+          assert.equal(reused.success, false)
+          assert.include(reused.details, 'F9')
+          assert.include(reused.details, paymentTxid)
+          assert.include(reused.details, CID_A)
+          assert.include(reused.details, 'One payment txid may back only one pin claim')
+          assert.lengthOf(store, 1)
+          assert.isUndefined(store.find(record => record.cid === CID_B))
+
+          // 3. A re-claim / renewal of the SAME CID with the same payment txid
+          // keeps working and updates the existing record.
+          const renewal = await uut.processPinClaim({ ...inObj, cid: CID_A, claimTxid: CLAIM_A_RENEWAL })
+          assert.equal(renewal.success, true)
+          assert.lengthOf(store, 1)
+          assert.equal(store[0].cid, CID_A)
+          assert.equal(store[0].proofOfBurnTxid, paymentTxid)
+          // The existing record is updated in place (the second save).
+          assert.equal(store[0].save.callCount, 2)
+        } finally {
+          uut.adapters.localdb.Pins = origPins
+        }
+      })
+
+      it('should reject a re-cased payment txid reused by a different CID', async () => {
+        stubWallet({
+          [CLAIM_A]: claim(CID_A, CLAIM_A),
+          [CLAIM_B]: claim(CID_B, CLAIM_B)
+        })
+
+        const store = []
+        const origPins = uut.adapters.localdb.Pins
+        uut.adapters.localdb.Pins = makePinsMock(store)
+
+        try {
+          const first = await uut.processPinClaim({ ...inObj, cid: CID_A, claimTxid: CLAIM_A })
+          assert.equal(first.success, true)
+
+          // BCH txids are case-insensitive hex: upper-casing the known payment
+          // txid must not dodge the F9 check.
+          const reused = await uut.processPinClaim({
+            ...inObj,
+            cid: CID_B,
+            claimTxid: CLAIM_B,
+            proofOfBurnTxid: paymentTxid.toUpperCase()
+          })
+
+          assert.equal(reused.success, false)
+          assert.include(reused.details, 'F9')
+          assert.include(reused.details, CID_A)
+          assert.lengthOf(store, 1)
+        } finally {
+          uut.adapters.localdb.Pins = origPins
+        }
+      })
     })
   })
 
