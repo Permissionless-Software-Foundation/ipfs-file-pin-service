@@ -413,8 +413,10 @@ describe('#ipfs-use-case', () => {
 
       // Minimal in-memory stand-in for the Mongoose Pins model. It mirrors the
       // two lookups processPinClaim() performs: one by payment txid, one by CID.
+      // `findOne` honours the en/strength-2 collation that the real query passes,
+      // and records every call so tests can assert there is no `$regex` fallback.
       function makePinsMock (store) {
-        return class PinsMock {
+        class PinsMock {
           constructor (data) {
             Object.assign(this, data)
             if (!Array.isArray(this.claimTxids)) this.claimTxids = []
@@ -423,18 +425,59 @@ describe('#ipfs-use-case', () => {
             store.push(this)
           }
 
-          static async findOne (query) {
+          static async findOne (query, projection, options = {}) {
+            PinsMock.calls.push({ query, options })
+            const collation = options && options.collation
             return store.find(record => {
               if (typeof query.cid === 'string') return record.cid === query.cid
               if (typeof query.proofOfBurnTxid === 'string') {
+                if (collation && collation.locale === 'en' && collation.strength === 2) {
+                  return typeof record.proofOfBurnTxid === 'string' &&
+                    record.proofOfBurnTxid.trim().toLowerCase() === query.proofOfBurnTxid.trim().toLowerCase()
+                }
                 return record.proofOfBurnTxid === query.proofOfBurnTxid
-              }
-              if (query.proofOfBurnTxid && query.proofOfBurnTxid.$regex) {
-                const re = new RegExp(query.proofOfBurnTxid.$regex, query.proofOfBurnTxid.$options || '')
-                return record.proofOfBurnTxid && re.test(record.proofOfBurnTxid)
               }
               return false
             }) || null
+          }
+        }
+        PinsMock.calls = []
+        return PinsMock
+      }
+
+      // A store-level duplicate-key failure, shaped like the driver's
+      // MongoServerError. The E11000 path must never leak this to the client.
+      function duplicateKeyError () {
+        return Object.assign(new Error('E11000 duplicate key error collection: test.pins index: proofOfBurnTxid_unique_ci'), {
+          code: 11000,
+          name: 'MongoServerError',
+          keyPattern: { proofOfBurnTxid: 1 }
+        })
+      }
+
+      // Pins mock for the E11000 path: the layer-1 pre-check misses (simulating
+      // two concurrent racers), the insert throws, and the winner lookup then
+      // returns `winner`.
+      function makeRacePinsMock ({ winner, saveError = duplicateKeyError() }) {
+        let paymentLookups = 0
+        return class RacePinsMock {
+          constructor (data) {
+            Object.assign(this, data)
+          }
+
+          async save () {
+            throw saveError
+          }
+
+          static async findOne (query, projection, options = {}) {
+            if (typeof query.cid === 'string') return null
+            if (typeof query.proofOfBurnTxid === 'string') {
+              paymentLookups += 1
+              // First call is the layer-1 pre-check; both racers miss it.
+              if (paymentLookups === 1) return null
+              return winner
+            }
+            return null
           }
         }
       }
@@ -527,6 +570,119 @@ describe('#ipfs-use-case', () => {
           assert.include(reused.details, 'F9')
           assert.include(reused.details, CID_A)
           assert.lengthOf(store, 1)
+        } finally {
+          uut.adapters.localdb.Pins = origPins
+        }
+      })
+
+      it('should normalize the payment txid on write and in the F9 lookup', async () => {
+        stubWallet({ [CLAIM_A]: claim(CID_A, CLAIM_A) })
+
+        const store = []
+        const PinsMock = makePinsMock(store)
+        const origPins = uut.adapters.localdb.Pins
+        uut.adapters.localdb.Pins = PinsMock
+
+        try {
+          const result = await uut.processPinClaim({
+            ...inObj,
+            cid: CID_A,
+            claimTxid: CLAIM_A,
+            proofOfBurnTxid: `  ${paymentTxid.toUpperCase()}  `
+          })
+
+          assert.equal(result.success, true)
+          assert.lengthOf(store, 1)
+          // trim + lowercase, so the app and the collated index agree.
+          assert.equal(store[0].proofOfBurnTxid, paymentTxid)
+
+          const paymentLookup = PinsMock.calls.find(call => typeof call.query.proofOfBurnTxid !== 'undefined')
+          assert.equal(paymentLookup.query.proofOfBurnTxid, paymentTxid)
+        } finally {
+          uut.adapters.localdb.Pins = origPins
+        }
+      })
+
+      it('should find a legacy re-cased record through the collated exact lookup, with no $regex fallback', async () => {
+        stubWallet({ [CLAIM_B]: claim(CID_B, CLAIM_B) })
+
+        // A record written before normalization, in upper-case hex. Only the
+        // collated equality query can match it; the old $regex fallback is gone.
+        const store = [{ proofOfBurnTxid: paymentTxid.toUpperCase(), cid: CID_A }]
+        const PinsMock = makePinsMock(store)
+        const origPins = uut.adapters.localdb.Pins
+        uut.adapters.localdb.Pins = PinsMock
+
+        try {
+          const result = await uut.processPinClaim({ ...inObj, cid: CID_B, claimTxid: CLAIM_B })
+
+          assert.equal(result.success, false)
+          assert.include(result.details, 'F9')
+          assert.include(result.details, CID_A)
+          assert.lengthOf(store, 1)
+
+          const paymentLookups = PinsMock.calls.filter(call => typeof call.query.proofOfBurnTxid !== 'undefined')
+          assert.isAtLeast(paymentLookups.length, 1)
+          for (const lookup of paymentLookups) {
+            assert.deepEqual(lookup.options.collation, { locale: 'en', strength: 2 })
+            assert.isUndefined(lookup.query.proofOfBurnTxid.$regex)
+            assert.isUndefined(lookup.query.proofOfBurnTxid.$options)
+          }
+        } finally {
+          uut.adapters.localdb.Pins = origPins
+        }
+      })
+
+      it('should convert an E11000 race on insert into the F9 soft rejection (different CID)', async () => {
+        stubWallet({ [CLAIM_B]: claim(CID_B, CLAIM_B) })
+
+        const PinsMock = makeRacePinsMock({ winner: { cid: CID_A, proofOfBurnTxid: paymentTxid } })
+        const origPins = uut.adapters.localdb.Pins
+        uut.adapters.localdb.Pins = PinsMock
+
+        try {
+          const result = await uut.processPinClaim({ ...inObj, cid: CID_B, claimTxid: CLAIM_B })
+
+          assert.equal(result.success, false)
+          assert.include(result.details, 'F9')
+          assert.include(result.details, paymentTxid)
+          assert.include(result.details, CID_A)
+          assert.notInclude(result.details, 'E11000')
+        } finally {
+          uut.adapters.localdb.Pins = origPins
+        }
+      })
+
+      it('should treat an E11000 race as idempotent success when the winner has the same CID', async () => {
+        stubWallet({ [CLAIM_A]: claim(CID_A, CLAIM_A) })
+
+        const PinsMock = makeRacePinsMock({ winner: { cid: CID_A, proofOfBurnTxid: paymentTxid } })
+        const origPins = uut.adapters.localdb.Pins
+        uut.adapters.localdb.Pins = PinsMock
+
+        try {
+          const result = await uut.processPinClaim({ ...inObj, cid: CID_A, claimTxid: CLAIM_A })
+
+          assert.equal(result.success, true)
+          assert.include(result.details, 'same CID')
+          assert.include(result.details, CID_A)
+        } finally {
+          uut.adapters.localdb.Pins = origPins
+        }
+      })
+
+      it('should not convert a non-duplicate save error into F9', async () => {
+        stubWallet({ [CLAIM_A]: claim(CID_A, CLAIM_A) })
+
+        const PinsMock = makeRacePinsMock({ winner: null, saveError: new Error('disk full') })
+        const origPins = uut.adapters.localdb.Pins
+        uut.adapters.localdb.Pins = PinsMock
+
+        try {
+          await uut.processPinClaim({ ...inObj, cid: CID_A, claimTxid: CLAIM_A })
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.message, 'disk full')
         } finally {
           uut.adapters.localdb.Pins = origPins
         }

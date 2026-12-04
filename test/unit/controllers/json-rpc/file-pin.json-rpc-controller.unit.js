@@ -311,6 +311,22 @@ describe('#FilePinRPC', () => {
       assert.equal(result.endpoint, 'pinClaim')
     })
 
+    it('should map an F9 duplicate-payment soft rejection to status 422', async () => {
+      const rpcData = { payload: { params: { cid: 'cid' } } }
+      const details = 'F9: Payment TX aa is already claimed by CID bafycid. One payment txid may back only one pin claim.'
+      sandbox.stub(uut.useCases.ipfs, 'processPinClaim').resolves({ success: false, details })
+
+      const result = await uut.pinClaim(rpcData)
+
+      // This is the mapping the E11000 path now feeds: the client gets a
+      // 422-class F9 rejection, not a 500 with a raw Mongo string.
+      assert.equal(result.success, false)
+      assert.equal(result.status, 422)
+      assert.equal(result.message, details)
+      assert.equal(result.details, details)
+      assert.equal(result.endpoint, 'pinClaim')
+    })
+
     it('should report success:false and status 422 when success is explicitly false (P-1)', async () => {
       const rpcData = { payload: { params: {} } }
       sandbox.stub(uut.useCases.ipfs, 'processPinClaim').resolves({ success: false, details: 'F7: not configured' })
