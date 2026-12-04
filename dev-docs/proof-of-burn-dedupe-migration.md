@@ -20,7 +20,9 @@ This migration is the second half of F9:
 2. create a case-insensitive unique index on `proofOfBurnTxid`.
 
 **The script is not run automatically. Nothing in the app or the boot path
-calls it.** Execution is devops-only, after F9 is deployed and tested.
+calls it.** Execution is devops-only, after F9 is deployed and tested - and, in
+particular, only after the release carrying the E11000 -> F9 mapping is running
+in front of the collection being indexed (see "Operations sequence").
 
 ## Keep policy
 
@@ -78,10 +80,39 @@ SVC_ENV=prod DBURL='mongodb://user:pass@host:27017/ipfs-file-pin-prod' \
 Flags: `--apply`, `--confirm-prod`, `--dburi <uri>`, `--collection <name>`,
 `--help`. Equivalent npm script: `npm run dedupe:proof-of-burn -- --apply ...`.
 
-Recommended order: take a `mongodump` first, run the dry run against a **staging
-copy** of the production dump, review the groups, then run `--apply` against
-production. Deletions are not reversible; re-running the script is idempotent
-(it will simply find no duplicate groups and an existing index).
+## Operations sequence
+
+Run these steps **in this order**. The order is load-bearing, not a preference:
+the release that maps E11000 to F9 (`processPinClaim()` /
+`isDuplicateKeyError()`) must already be live when the unique index appears.
+If the index is built first, there is a window in which a concurrent second
+claim for the same payment txid passes the read pre-check and its insert then
+fails on the index - and the running code, not yet holding the mapping, hands
+the client the raw Mongo duplicate-key error as a 500 instead of the F9 soft
+rejection. Deploy first, build the index second.
+
+1. **Dump (snapshot/backup).** `mongodump` the production database and keep the
+   dump with the migration record. Restore it into a **staging copy** for the
+   dry run; the dump is also the only rollback path for the deletes.
+2. **Deploy the app code.** Ship the release that contains the E11000 -> F9
+   mapping and the payment-txid normalization to every writer in front of the
+   collection. Confirm the deployed build is what is actually running (old
+   processes drained, not just pods replaced) before continuing.
+3. **Dry run (audit).** Run the script with no flags against the staging copy of
+   the production dump: review every duplicate group, and specifically the
+   `pinnedDeletes` warnings. Do not proceed until that list has been read.
+   - **Pre-apply verification (one line, do not skip):** verify the running
+     service returns the F9 soft rejection on duplicate-key (code 11000) before
+     building the index - e.g. re-claim a payment txid already claimed by a
+     different CID and expect the F9 error, not a 500 or a raw Mongo error.
+     This is the check that proves step 2 is complete and the window is closed.
+4. **Apply (dedupe + build index).** Run `--apply --confirm-prod` against
+   production. It deletes the losing duplicate rows and then creates
+   `proofOfBurnTxid_unique_ci`.
+
+Deletions are not reversible; re-running the script is idempotent (it will
+simply find no duplicate groups and an existing index), so an interrupted apply
+can be re-run rather than repaired by hand.
 
 ## Safety guards
 
@@ -131,7 +162,10 @@ payment txid (`trim().toLowerCase()`) and keeps its pre-check as the first layer
 for index-less deployments. Two concurrent claims for the same NEW payment both
 pass that read; the store then rejects the second insert with E11000, which the
 claim path converts into the same F9 soft rejection (different CID) or an
-idempotent success (same CID). Clients never see the raw Mongo error.
+idempotent success (same CID). Clients never see the raw Mongo error. This is
+only true of the release deployed in step 2 of the operations sequence: an older
+build running against the new index returns the raw E11000 exactly when the
+index is hottest, i.e. in the window right after it is created.
 
 ### Verification
 
