@@ -255,7 +255,7 @@ See [periodic-pin-retry.md](./periodic-pin-retry.md) for a full explanation. Sum
 | F6 | Presented TX is not a BCH payment to the payout address |
 | F7 | Misconfiguration (`SATS_PER_MB` / `PAYOUT_ADDRESS` unset, or payments disabled) |
 | F8 | Address canonicalization failure (config address or payment output) |
-| F9 | Not applicable yet (council/PS009 registry auth is a TODO) |
+| F9 | One claim per payment: the payment txid has already been used to pin a **different CID** (case-insensitive look-up; soft-reject `{success:false, details:"F9: ... is already claimed by CID ..."}`). Renewal re-claim of the **same CID** with the same payment txid remains allowed. Enforced in Phase 1 since PR #88 (F9); the unique-index enforcement ships separately as the dedupe migration (PS010 one-payment-one-claim). |
 | F10 | Registry data stale: the last successful on-chain sync is older than the bounded staleness window |
 
 ## Pool registry (opt-in)
