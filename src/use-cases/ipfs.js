@@ -28,6 +28,7 @@ import PinEntity from '../entities/pin.js'
 import config from '../../config/index.js'
 import LocalPinsEntity from '../entities/local-pins.js'
 import { sumSatsToPayout, validatePayment, normalizeMainnetAddress } from './bch-payment.js'
+import { TXID_COLLATION, normalizePaymentTxid, buildF9Details, isDuplicateKeyError } from '../lib/payment-txid.js'
 
 // Lighthouse mirror defaults. Every pinned file is a plain (unwrapped) single
 // file, so the query string asks for a plain CIDv1 / raw-leaves import with no
@@ -520,6 +521,52 @@ class IpfsUseCases {
     }
   }
 
+  // Collated exact lookup for the F9 payment-txid check. The migration's unique
+  // index is en/strength-2 (case-insensitive), so an exact equality query that
+  // specifies the same collation both matches re-cased txids and can use the
+  // index. The old `$regex` fallback could not.
+  _findPaymentClaim (Pins, paymentTxid) {
+    return Pins.findOne(
+      { proofOfBurnTxid: paymentTxid },
+      null,
+      { collation: TXID_COLLATION }
+    )
+  }
+
+  // One message for every F9 rejection: the pre-check and the E11000 path must
+  // be indistinguishable to a client.
+  _f9Details (paymentTxid, existingCid) {
+    return buildF9Details(paymentTxid, existingCid || 'an unknown CID')
+  }
+
+  // E11000 is the store-level F9 check: two concurrent claims for the same NEW
+  // payment both pass the pre-check, and only the unique index can stop both.
+  // Read the winner and turn the duplicate-key error into the same soft
+  // rejection (different CID) or an idempotent success (same CID). Returns null
+  // for every other error, so real failures keep propagating.
+  async _resolvePaymentTxidConflict ({ Pins, paymentTxid, cid, err }) {
+    if (!isDuplicateKeyError(err)) return null
+
+    let winner = null
+    try {
+      winner = await this._findPaymentClaim(Pins, paymentTxid)
+    } catch (lookupErr) {
+      console.error('Could not read the winning payment-txid claim after E11000: ', lookupErr)
+    }
+
+    if (winner && winner.cid && String(winner.cid).toLowerCase() === String(cid).toLowerCase()) {
+      return {
+        success: true,
+        details: `Payment TX ${paymentTxid} is already claimed by the same CID ${winner.cid}. Treating this as an idempotent re-claim.`
+      }
+    }
+
+    return {
+      success: false,
+      details: this._f9Details(paymentTxid, winner && winner.cid)
+    }
+  }
+
   // Process a new pin claim by adding it to the database.
   // This function is called by the REST API /ipfs/pin-claim controller.
   //
@@ -537,7 +584,7 @@ class IpfsUseCases {
       console.log(`processPinClaim() inObj at ${now.toLocaleString()}: `, inObj)
       // `proofOfBurnTxid` is the historical wire key for the payment txid
       // (PS010 §5.2). The key is frozen; only the local name is clearer.
-      const { proofOfBurnTxid: paymentTxid, cid, claimTxid, filename, address } = inObj
+      const { proofOfBurnTxid: presentedPaymentTxid, cid, claimTxid, filename, address } = inObj
 
       // Fail closed if the BCH payment path is not configured. There is no
       // fallback address and no fallback rate (PS010 §7.3 F1/F7).
@@ -576,8 +623,11 @@ class IpfsUseCases {
 
       // Cheap shape checks, before the propagation sleep: a malformed txid can
       // never be fetched, so there is no reason to wait three seconds for it.
-      if (!paymentTxid || typeof paymentTxid !== 'string' || !/^[0-9a-f]{64}$/i.test(paymentTxid)) {
-        throw new Error(`proofOfBurnTxid (the payment txid) must be a 64-character hex TXID string. Received: ${paymentTxid}`)
+      // Normalize first so the stored value, the F9 lookup and the migration's
+      // unique index all agree on one canonical form.
+      const paymentTxid = normalizePaymentTxid(presentedPaymentTxid)
+      if (!paymentTxid || !/^[0-9a-f]{64}$/i.test(paymentTxid)) {
+        throw new Error(`proofOfBurnTxid (the payment txid) must be a 64-character hex TXID string. Received: ${presentedPaymentTxid}`)
       }
       if (!claimTxid || typeof claimTxid !== 'string' || !/^[0-9a-f]{64}$/i.test(claimTxid)) {
         throw new Error(`claimTxid must be a 64-character hex TXID string. Received: ${claimTxid}`)
@@ -635,7 +685,7 @@ class IpfsUseCases {
           details: `P2: Claim TX ${claimTxid} does not carry a parseable PS010 §5.1 claim OP_RETURN with a 32-byte field 2. Rejecting pin claim.`
         }
       }
-      if (claimPaymentTxid !== paymentTxid.toLowerCase()) {
+      if (claimPaymentTxid !== paymentTxid) {
         return {
           success: false,
           details: `P2: Claim TX ${claimTxid} field 2 names payment TX ${claimPaymentTxid}, not the presented payment TX ${paymentTxid}. Rejecting pin claim.`
@@ -755,17 +805,11 @@ class IpfsUseCases {
       // to claim a different CID for free, because the payment genuinely pays
       // the payout address and the claim OP_RETURN names that payment txid.
       //
-      // A re-claim or renewal of the SAME CID with the same payment txid must
-      // keep working, so only a different CID is rejected. BCH txids are
-      // case-insensitive hex: the exact lookup mirrors the indexed query, and
-      // the fallback case-insensitive lookup prevents re-casing a known
-      // payment txid to dodge the check.
-      let existingPaymentClaim = await Pins.findOne({ proofOfBurnTxid: paymentTxid })
-      if (!existingPaymentClaim) {
-        existingPaymentClaim = await Pins.findOne({
-          proofOfBurnTxid: { $regex: `^${paymentTxid}$`, $options: 'i' }
-        })
-      }
+      // Layer 1 (index-less deployments): read before writing. The lookup is an
+      // exact equality query under the same collation as the migration's unique
+      // index, so it is case-insensitive and can use that index once it exists.
+      // It replaces the old `$regex` fallback, which could not use the index.
+      const existingPaymentClaim = await this._findPaymentClaim(Pins, paymentTxid)
       if (existingPaymentClaim) {
         const existingCid = existingPaymentClaim.cid
         // A record that holds this payment txid but no CID is malformed and
@@ -773,78 +817,92 @@ class IpfsUseCases {
         if (!existingCid || existingCid.toLowerCase() !== cid.toLowerCase()) {
           return {
             success: false,
-            details: `F9: Payment TX ${paymentTxid} is already claimed by CID ${existingCid}. One payment txid may back only one pin claim.`
+            details: this._f9Details(paymentTxid, existingCid)
           }
         }
       }
 
-      // Update dbModel if it exists and update renewal data if applicable.
-      await this.handleRenewal(
-        { ...inObj, satsPaid: payment.satsPaid, payoutAddress, paymentKind, registryTxid, epochValidFromHeight, epochSatsPerMb },
-        claimTxDetails,
-        paymentTxDetails
-      )
+      // Layer 2 (store-level guard): a conditional upsert. Two concurrent claims
+      // for the same NEW payment can both pass the read above, so only the
+      // unique index can pick a single winner. Normalize the txid, attempt the
+      // insert/update, and convert an E11000 into the same F9 soft rejection
+      // (or an idempotent same-CID success). Without this, the loser gets an
+      // HTTP 500 with a raw Mongo string and a retryable client re-broadcasts a
+      // claim transaction (~500 sats) for nothing.
+      let dbModel
+      try {
+        // Update dbModel if it exists and update renewal data if applicable.
+        await this.handleRenewal(
+          { ...inObj, proofOfBurnTxid: paymentTxid, satsPaid: payment.satsPaid, payoutAddress, paymentKind, registryTxid, epochValidFromHeight, epochSatsPerMb },
+          claimTxDetails,
+          paymentTxDetails
+        )
 
-      // Code below commented out because of the following corner cases:
-      // - If CID was previously submitted with too small of a payment, the claim
-      //   can be re-submitted with a proper payment.
-      // - Same CID is re-submitted to renew the pinning for another year.
-      // Check to see CID is not already in database.
+        // Code below commented out because of the following corner cases:
+        // - If CID was previously submitted with too small of a payment, the claim
+        //   can be re-submitted with a proper payment.
+        // - Same CID is re-submitted to renew the pinning for another year.
+        // Check to see CID is not already in database.
 
-      let dbModel = await Pins.findOne({ cid })
-      if (dbModel) {
-        console.log(`A database model for CID ${cid} already exists. Existing state:`)
-        console.log(`validClaim: ${dbModel.validClaim}`)
-        console.log(`dataPinned: ${dbModel.dataPinned}`)
+        dbModel = await Pins.findOne({ cid })
+        if (dbModel) {
+          console.log(`A database model for CID ${cid} already exists. Existing state:`)
+          console.log(`validClaim: ${dbModel.validClaim}`)
+          console.log(`dataPinned: ${dbModel.dataPinned}`)
 
-        if (dbModel.validClaim && !dbModel.dataPinned) {
-          console.log(`CID ${cid} already has valid pin claim and is awaiting download.`)
-          return {
-            success: true,
-            details: 'CID already has valid pin claim and is awaiting download.'
+          if (dbModel.validClaim && !dbModel.dataPinned) {
+            console.log(`CID ${cid} already has valid pin claim and is awaiting download.`)
+            return {
+              success: true,
+              details: 'CID already has valid pin claim and is awaiting download.'
+            }
+          } else if (dbModel.validClaim && dbModel.dataPinned) {
+            console.log(`CID ${cid} already has valid pin claim. It has already been downloaded and pinned.`)
+            return {
+              success: true,
+              details: 'CID already has valid pin claim. It has already been downloaded and pinned.'
+            }
           }
-        } else if (dbModel.validClaim && dbModel.dataPinned) {
-          console.log(`CID ${cid} already has valid pin claim. It has already been downloaded and pinned.`)
-          return {
-            success: true,
-            details: 'CID already has valid pin claim. It has already been downloaded and pinned.'
-          }
-        }
 
-        // The previous claim for this CID did not validate. Adopt the payment
-        // just submitted, so the retry path validates the fresh payment.
-        // Archive the superseded payment txid first, matching handleRenewal().
-        // `pobTxids` keeps its historical name (PS010 §5.2).
-        const priorPaymentTxid = dbModel.proofOfBurnTxid
-        if (priorPaymentTxid && priorPaymentTxid !== paymentTxid) {
-          if (!Array.isArray(dbModel.pobTxids)) dbModel.pobTxids = []
-          if (!dbModel.pobTxids.includes(priorPaymentTxid)) dbModel.pobTxids.push(priorPaymentTxid)
-        }
-        dbModel.proofOfBurnTxid = paymentTxid
-        dbModel.paymentKind = paymentKind
-        dbModel.satsPaid = payment.satsPaid
-        dbModel.payoutAddress = payoutAddress
-        if (registryTxid) {
-          dbModel.registryTxid = registryTxid
-          if (epochValidFromHeight !== undefined && epochValidFromHeight !== null) {
-            dbModel.epochValidFromHeight = epochValidFromHeight
+          // The previous claim for this CID did not validate. Adopt the payment
+          // just submitted, so the retry path validates the fresh payment.
+          // Archive the superseded payment txid first, matching handleRenewal().
+          // `pobTxids` keeps its historical name (PS010 §5.2).
+          const priorPaymentTxid = dbModel.proofOfBurnTxid
+          if (priorPaymentTxid && priorPaymentTxid !== paymentTxid) {
+            if (!Array.isArray(dbModel.pobTxids)) dbModel.pobTxids = []
+            if (!dbModel.pobTxids.includes(priorPaymentTxid)) dbModel.pobTxids.push(priorPaymentTxid)
           }
-          if (epochSatsPerMb !== undefined && epochSatsPerMb !== null) {
-            dbModel.epochSatsPerMb = epochSatsPerMb
+          dbModel.proofOfBurnTxid = paymentTxid
+          dbModel.paymentKind = paymentKind
+          dbModel.satsPaid = payment.satsPaid
+          dbModel.payoutAddress = payoutAddress
+          if (registryTxid) {
+            dbModel.registryTxid = registryTxid
+            if (epochValidFromHeight !== undefined && epochValidFromHeight !== null) {
+              dbModel.epochValidFromHeight = epochValidFromHeight
+            }
+            if (epochSatsPerMb !== undefined && epochSatsPerMb !== null) {
+              dbModel.epochSatsPerMb = epochSatsPerMb
+            }
+          } else {
+            // Adopting a Phase-1 payment must not inherit stale registry facts
+            // from an earlier registry-tier attempt.
+            dbModel.registryTxid = undefined
+            dbModel.epochValidFromHeight = undefined
+            dbModel.epochSatsPerMb = undefined
           }
+          await dbModel.save()
         } else {
-          // Adopting a Phase-1 payment must not inherit stale registry facts
-          // from an earlier registry-tier attempt.
-          dbModel.registryTxid = undefined
-          dbModel.epochValidFromHeight = undefined
-          dbModel.epochSatsPerMb = undefined
+          // Create the database model for this pin claim.
+          dbModel = new Pins(dbModelInput)
+          await dbModel.save()
+          console.log('Pin Claim added to database.')
         }
-        await dbModel.save()
-      } else {
-        // Create the database model for this pin claim.
-        dbModel = new Pins(dbModelInput)
-        await dbModel.save()
-        console.log('Pin Claim added to database.')
+      } catch (err) {
+        const f9Result = await this._resolvePaymentTxidConflict({ Pins, paymentTxid, cid, err })
+        if (f9Result) return f9Result
+        throw err
       }
 
       // Do not await, so that the process is not blocked

@@ -62,16 +62,17 @@ import mongoose from 'mongoose'
 // Local libraries
 import config from '../config/index.js'
 import Pins from '../src/adapters/localdb/models/pins.js'
+import { TXID_COLLATION, normalizePaymentTxid } from '../src/lib/payment-txid.js'
 
 // Hack to get __dirname back.
 // https://blog.logrocket.com/alternatives-dirname-node-js-es-modules/
 import * as url from 'url'
 
-// Collation used by the unique index. `strength: 2` ignores case but not
-// diacritics, which matches F9's case-insensitive txid comparison
-// (`{ $regex: '^<txid>$', $options: 'i' }` in src/use-cases/ipfs.js) without
-// also folding unrelated characters together.
-export const TXID_COLLATION = Object.freeze({ locale: 'en', strength: 2 })
+// The collation lives in src/lib/payment-txid.js so the claim path and this
+// migration cannot drift apart. `strength: 2` ignores case but not diacritics,
+// which matches F9's case-insensitive txid comparison without also folding
+// unrelated characters together.
+export { TXID_COLLATION }
 
 export const UNIQUE_INDEX_NAME = 'proofOfBurnTxid_unique_ci'
 
@@ -115,15 +116,10 @@ Options:
 // --- pure helpers -----------------------------------------------------------
 
 // Payment txids are hex: F9 compares them case-insensitively. Grouping uses the
-// same rule, and trims stray whitespace so a padded legacy value cannot dodge
-// the dedupe. Note the index itself does NOT trim (see the caveat in
-// dev-docs/proof-of-burn-dedupe-migration.md): blank strings are refused below.
-export function normalizeTxid (value) {
-  if (typeof value !== 'string') return null
-  const trimmed = value.trim()
-  if (trimmed.length === 0) return null
-  return trimmed.toLowerCase()
-}
+// same rule as the claim path (trim + lowercase). Note the index itself does NOT
+// trim (see the caveat in dev-docs/proof-of-burn-dedupe-migration.md): blank
+// strings are refused below.
+export const normalizeTxid = normalizePaymentTxid
 
 function parseTime (value) {
   if (value === undefined || value === null) return null
