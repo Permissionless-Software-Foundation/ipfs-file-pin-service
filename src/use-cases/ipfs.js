@@ -750,6 +750,34 @@ class IpfsUseCases {
 
       const Pins = this.adapters.localdb.Pins
 
+      // F9: one payment txid may back only one pin claim. Without this check an
+      // attacker can copy a public payment txid from a block explorer and use it
+      // to claim a different CID for free, because the payment genuinely pays
+      // the payout address and the claim OP_RETURN names that payment txid.
+      //
+      // A re-claim or renewal of the SAME CID with the same payment txid must
+      // keep working, so only a different CID is rejected. BCH txids are
+      // case-insensitive hex: the exact lookup mirrors the indexed query, and
+      // the fallback case-insensitive lookup prevents re-casing a known
+      // payment txid to dodge the check.
+      let existingPaymentClaim = await Pins.findOne({ proofOfBurnTxid: paymentTxid })
+      if (!existingPaymentClaim) {
+        existingPaymentClaim = await Pins.findOne({
+          proofOfBurnTxid: { $regex: `^${paymentTxid}$`, $options: 'i' }
+        })
+      }
+      if (existingPaymentClaim) {
+        const existingCid = existingPaymentClaim.cid
+        // A record that holds this payment txid but no CID is malformed and
+        // cannot be proven to be the same claim: fail closed.
+        if (!existingCid || existingCid.toLowerCase() !== cid.toLowerCase()) {
+          return {
+            success: false,
+            details: `F9: Payment TX ${paymentTxid} is already claimed by CID ${existingCid}. One payment txid may back only one pin claim.`
+          }
+        }
+      }
+
       // Update dbModel if it exists and update renewal data if applicable.
       await this.handleRenewal(
         { ...inObj, satsPaid: payment.satsPaid, payoutAddress, paymentKind, registryTxid, epochValidFromHeight, epochSatsPerMb },
