@@ -298,6 +298,96 @@ describe('#IPFS REST API', () => {
     })
   })
 
+  describe('#GET /pin-by-payment/:txid', () => {
+    const TXID =
+      '52dd6c80fbdc93c79b2421fe3cb5e610f9ab41da629acc5fdf2943776445f6a9'
+
+    it('should return 200 with the payment document on success', async () => {
+      const pin = {
+        schemaVersion: 1,
+        success: true,
+        paymentTxid: TXID,
+        proofOfBurnTxid: TXID,
+        cid: 'bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44',
+        pinStatus: 'pinned',
+        pinned: true,
+        paid: 546
+      }
+      sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').resolves(pin)
+
+      ctx.params = { txid: TXID }
+
+      await uut.pinByPayment(ctx)
+
+      assert.equal(ctx.status, 200)
+      assert.isTrue(ctx.body.success)
+      assert.equal(ctx.body.pinStatus, 'pinned')
+      assert.equal(ctx.body.paymentTxid, TXID)
+      // No envelope `status` on the pin-service REST route: `pinStatus` is the
+      // discriminator (`status` is only added by the JSON-RPC relay envelope).
+      assert.notProperty(ctx.body, 'status')
+    })
+
+    it('should return 404 as a JSON body when no pin record exists', async () => {
+      const err = new Error(`No pin claim is backed by payment txid ${TXID}.`)
+      err.status = 404
+      sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').rejects(err)
+
+      ctx.params = { txid: TXID }
+
+      await uut.pinByPayment(ctx)
+
+      // Status-then-body ordering regression test: a body-first handler would
+      // leave ctx.status at 200.
+      assert.equal(ctx.status, 404)
+      assert.equal(ctx.body.status, 404)
+      assert.equal(ctx.body.error, 'Not Found')
+      assert.isFalse(ctx.body.success)
+      assert.include(ctx.body.message, TXID)
+      assert.equal(ctx.type, 'application/json')
+    })
+
+    it('should return 422 as a JSON body for a malformed txid', async () => {
+      const err = new Error(
+        'txid must be a 64-character hex transaction ID. Received: "abc"'
+      )
+      err.status = 422
+      sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').rejects(err)
+
+      ctx.params = { txid: 'abc' }
+
+      await uut.pinByPayment(ctx)
+
+      assert.equal(ctx.status, 422)
+      assert.equal(ctx.body.status, 422)
+      assert.equal(ctx.body.error, 'Unprocessable Entity')
+      assert.isFalse(ctx.body.success)
+      assert.include(ctx.body.message, 'Received: "abc"')
+    })
+
+    // handleError() defaults every unstamped error to 422. This route must not:
+    // an unreachable database is a server error, not a bad txid.
+    for (const [label, makeError] of [
+      ['an unstamped error', () => new Error('boom')],
+      ['a non-404/422 status', () => Object.assign(new Error('boom'), { status: 418 })]
+    ]) {
+      it(`should return 500 for ${label}`, async () => {
+        sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').rejects(makeError())
+
+        ctx.params = { txid: TXID }
+
+        await uut.pinByPayment(ctx)
+
+        assert.equal(ctx.status, 500)
+        assert.equal(ctx.body.status, 500)
+        assert.equal(ctx.body.error, 'Internal Server Error')
+        assert.isFalse(ctx.body.success)
+        assert.equal(ctx.body.message, 'boom')
+        assert.equal(ctx.type, 'application/json')
+      })
+    }
+  })
+
   describe('#GET /download/:cid', () => {
     it('should return 422 status on biz logic error', async () => {
       try {
