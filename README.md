@@ -25,7 +25,7 @@ The service is activated by [psf-slp-indexer-g2](https://github.com/Permissionle
 - **Pin Renewals** -- Supports renewing pins with a new BCH payment and claim. Superseded payment txids (`proofOfBurnTxid` values, field name retained) are archived in `pobTxids`.
 - **Configurable Pricing** -- Pin price is the operator-configured `SATS_PER_MB` (satoshis per MB per year). `GET /ipfs/payment-address` publishes the payout address and rate to clients. There is no USD oracle and no token price feed.
 - **User Management** -- Built-in user authentication with JWT tokens and Passport.js.
-- **Periodic Maintenance** -- Timer-based controllers handle pin processing (every 10 minutes), usage cleanup (every hour), and automatic restarts (every 6 hours).
+- **Periodic Maintenance** -- Timer-based controllers handle pin processing and download-queue retries (on the `pinRetryIntervalMs` interval, 10 minutes by default and overridable with `PIN_RETRY_INTERVAL_MS`), a download-queue size report (every 2 minutes), usage cleanup (every hour), and a usage backup (every 10 minutes).
 
 ## Requirements
 
