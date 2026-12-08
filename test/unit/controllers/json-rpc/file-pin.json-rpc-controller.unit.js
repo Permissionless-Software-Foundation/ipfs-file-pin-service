@@ -116,6 +116,19 @@ describe('#FilePinRPC', () => {
       const result = await uut.filePinRouter(rpcData)
       assert.isTrue(result)
     })
+    it('should route the call to the getPinByPayment endpoint', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinByPayment',
+            txid: '52dd6c80fbdc93c79b2421fe3cb5e610f9ab41da629acc5fdf2943776445f6a9'
+          }
+        }
+      }
+      sandbox.stub(uut, 'getPinByPayment').resolves(true)
+      const result = await uut.filePinRouter(rpcData)
+      assert.isTrue(result)
+    })
     it('should handle error', async () => {
       const rpcData = {
         payload: {
@@ -550,6 +563,127 @@ describe('#FilePinRPC', () => {
       assert.equal(result.status, 422)
       assert.equal(result.message, 'getPinStatus error')
       assert.equal(result.endpoint, 'getPinStatus')
+    })
+  })
+
+  describe('#getPinByPayment', () => {
+    const TXID =
+      '52dd6c80fbdc93c79b2421fe3cb5e610f9ab41da629acc5fdf2943776445f6a9'
+
+    it('should return the pin document with the RPC envelope', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinByPayment',
+            txid: TXID
+          }
+        }
+      }
+      const pin = {
+        schemaVersion: 1,
+        success: true,
+        paymentTxid: TXID,
+        proofOfBurnTxid: TXID,
+        cid: 'bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44',
+        pinStatus: 'pinned',
+        pinned: true,
+        paid: 546
+      }
+      const getPinByPaymentStub = sandbox
+        .stub(uut.useCases.ipfs, 'getPinByPayment')
+        .resolves(pin)
+
+      const result = await uut.getPinByPayment(rpcData)
+
+      assert.equal(result.success, true)
+      assert.equal(result.status, 200)
+      assert.equal(result.endpoint, 'getPinByPayment')
+      assert.equal(result.message, 'pin claim backed by this payment txid')
+      // The record fields must be at the top level, so a consumer can relay
+      // the document untouched.
+      assert.equal(result.paymentTxid, TXID)
+      assert.equal(result.pinStatus, 'pinned')
+      assert.equal(result.cid, pin.cid)
+      assert.isTrue(getPinByPaymentStub.calledOnceWith({ txid: TXID }))
+    })
+
+    it('should unwrap a Mongoose document with toObject() before spreading', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinByPayment',
+            txid: TXID
+          }
+        }
+      }
+      const record = {
+        paymentTxid: TXID,
+        cid: 'bafkreixxyz',
+        pinStatus: 'awaiting-pin'
+      }
+      // A Mongoose document exposes its fields via toObject(); spreading the
+      // document directly yields an empty object.
+      const mongooseLikeDoc = {
+        _doc: record,
+        toObject () {
+          return record
+        }
+      }
+      sandbox
+        .stub(uut.useCases.ipfs, 'getPinByPayment')
+        .resolves(mongooseLikeDoc)
+
+      const result = await uut.getPinByPayment(rpcData)
+
+      // Mirror the JSON-RPC wire format.
+      const wire = JSON.parse(JSON.stringify(result))
+
+      assert.equal(wire.cid, record.cid)
+      assert.equal(wire.paymentTxid, TXID)
+      assert.equal(wire.pinStatus, 'awaiting-pin')
+      assert.equal(wire.success, true)
+      assert.equal(wire.status, 200)
+      assert.equal(wire.endpoint, 'getPinByPayment')
+    })
+
+    it('should propagate a 404 for an unknown payment txid', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinByPayment',
+            txid: TXID
+          }
+        }
+      }
+      const err = new Error(`No pin claim is backed by payment txid ${TXID}.`)
+      err.status = 404
+      sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').rejects(err)
+
+      const result = await uut.getPinByPayment(rpcData)
+
+      assert.equal(result.success, false)
+      assert.equal(result.status, 404)
+      assert.equal(result.message, err.message)
+      assert.equal(result.endpoint, 'getPinByPayment')
+    })
+
+    it('should default to 422 when the error carries no status', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'getPinByPayment',
+            txid: 'abc'
+          }
+        }
+      }
+      sandbox.stub(uut.useCases.ipfs, 'getPinByPayment').throws(new Error('bad txid'))
+
+      const result = await uut.getPinByPayment(rpcData)
+
+      assert.equal(result.success, false)
+      assert.equal(result.status, 422)
+      assert.equal(result.message, 'bad txid')
+      assert.equal(result.endpoint, 'getPinByPayment')
     })
   })
 })

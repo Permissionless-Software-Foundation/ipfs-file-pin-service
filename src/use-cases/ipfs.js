@@ -41,6 +41,14 @@ const LIGHTHOUSE_DEFAULT_VERIFY_ATTEMPTS = 3
 const LIGHTHOUSE_DEFAULT_VERIFY_DELAY_MS = 2000
 const LIGHTHOUSE_ADD_QUERY = 'cid-version=1&raw-leaves=true&pin=true'
 
+// Collation for payment-txid lookups. It must match the collation of the
+// case-insensitive unique index on `proofOfBurnTxid` created by
+// scripts/dedupe-proof-of-burn.js (`proofOfBurnTxid_unique_ci`): MongoDB only
+// uses a collation index for a query that carries the same collation, so
+// without it the lookup degrades to a collection scan. `strength: 2` ignores
+// case but not diacritics, mirroring F9's case-insensitive txid comparison.
+export const TXID_COLLATION = Object.freeze({ locale: 'en', strength: 2 })
+
 function trimTrailingSlash (url) {
   return String(url).replace(/\/+$/, '')
 }
@@ -155,6 +163,7 @@ class IpfsUseCases {
     this.pinIsBeingTracked = this.pinIsBeingTracked.bind(this)
     this.removePinFromTracker = this.removePinFromTracker.bind(this)
     this.getPinStatus = this.getPinStatus.bind(this)
+    this.getPinByPayment = this.getPinByPayment.bind(this)
     this.downloadFile = this.downloadFile.bind(this)
     this.downloadCid = this.downloadCid.bind(this)
     this.getPinClaims = this.getPinClaims.bind(this)
@@ -1772,6 +1781,113 @@ class IpfsUseCases {
       console.error('Error in use-cases/ipfs.js/getPinStatus()')
       throw err
     }
+  }
+
+  // This is called by the /ipfs/pin-by-payment/:txid REST API endpoint and by
+  // the getPinByPayment JSON-RPC case (used by the consumer relay). It returns
+  // a projected, schema-versioned document describing the pin claim that is
+  // backed by a BCH payment txid.
+  async getPinByPayment (inObj = {}) {
+    try {
+      const raw = inObj.txid
+
+      // BCH txids are hex and case-insensitive, so normalize before validating:
+      // a pasted UPPERCASE txid must resolve, and a trailing space must not 422.
+      const txid = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+
+      if (!txid) {
+        const err = new Error('txid is required.')
+        err.status = 422
+        throw err
+      }
+
+      if (!/^[0-9a-f]{64}$/.test(txid)) {
+        const err = new Error(
+          `txid must be a 64-character hex transaction ID. Received: "${raw}"`
+        )
+        err.status = 422
+        throw err
+      }
+
+      const Pins = this.adapters.localdb.Pins
+
+      // The supporting unique index is a *collation* index, so the query has to
+      // carry the same collation (see TXID_COLLATION above). Do not replace
+      // this with a case-insensitive $regex: this route is public and hot.
+      const pin = await Pins.findOne({ proofOfBurnTxid: txid })
+        .collation(TXID_COLLATION)
+
+      // No $or on `pobTxids`: it is unindexed, so every unknown txid would be a
+      // collection scan. Superseded payment txids therefore 404 (design O1).
+      if (!pin) {
+        const err = new Error(`No pin claim is backed by payment txid ${txid}.`)
+        err.status = 404
+        throw err
+      }
+
+      return this._formatPinByPayment(pin)
+    } catch (err) {
+      console.error('Error in use-cases/ipfs.js/getPinByPayment(): ', err)
+      throw err
+    }
+  }
+
+  // Format a pin record for the /ipfs/pin-by-payment/:txid document.
+  // Only the fields named here are returned. The raw payment and claim TX
+  // objects (pobTxDetails, claimTxDetails, ~5 KB each) and the internal retry
+  // bookkeeping must never leak into a public verifiability document.
+  _formatPinByPayment (pin) {
+    // A Mongoose document exposes its fields through toObject(); direct
+    // property access works either way, so accept both shapes.
+    const doc = pin && typeof pin.toObject === 'function' ? pin.toObject() : pin
+
+    const {
+      proofOfBurnTxid, cid, filename, claimTxid, validClaim, dataPinned,
+      satsPaid, payoutAddress, paymentKind, address, fileSize, recordTime,
+      lighthouseStatus, lighthouseCid, registryTxid, epochValidFromHeight,
+      epochSatsPerMb
+    } = doc
+
+    // §2.4: `validClaim: false` wins over `dataPinned` — a rejected claim never
+    // becomes `pinned`. `null`/undefined means validation has not finished.
+    let pinStatus = dataPinned ? 'pinned' : 'awaiting-pin'
+    if (validClaim === false) pinStatus = 'rejected'
+    if (validClaim === null || validClaim === undefined) pinStatus = 'pending'
+
+    const out = {
+      schemaVersion: 1,
+      success: true,
+      paymentTxid: proofOfBurnTxid,
+      proofOfBurnTxid,
+      cid,
+      filename,
+      claimTxid,
+      pinStatus,
+      validClaim,
+      dataPinned,
+      pinned: dataPinned,
+      satsPaid,
+      paid: satsPaid,
+      payoutAddress,
+      paymentKind,
+      address,
+      fileSize,
+      recordTime,
+      recordedAt: new Date(recordTime).toISOString(),
+      time: recordTime,
+      lighthouseStatus,
+      lighthouseCid,
+      downloadLink: `${this.config.domainName}/ipfs/download/${cid}`,
+      viewLink: `${this.config.domainName}/ipfs/view/${cid}`
+    }
+
+    // Registry-tier provenance. Omitted (not null/undefined) for Phase-1
+    // records so a client can test for presence.
+    if (registryTxid !== undefined && registryTxid !== null) out.registryTxid = registryTxid
+    if (epochValidFromHeight !== undefined && epochValidFromHeight !== null) out.epochValidFromHeight = epochValidFromHeight
+    if (epochSatsPerMb !== undefined && epochSatsPerMb !== null) out.epochSatsPerMb = epochSatsPerMb
+
+    return out
   }
 
   // Download a pinned file to a client, given its CID.

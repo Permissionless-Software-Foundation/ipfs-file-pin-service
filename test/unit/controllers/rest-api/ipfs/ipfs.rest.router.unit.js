@@ -12,6 +12,8 @@ import UseCasesMock from '../../../mocks/use-cases/index.js'
 import IpfsRouter from '../../../../../src/controllers/rest-api/ipfs/index.js'
 // const app = require('../../../mocks/app-mock')
 
+import { context as mockContext } from '../../../mocks/ctx-mock.js'
+
 let uut
 let sandbox
 // let ctx
@@ -82,6 +84,35 @@ describe('#IPFS-REST-Router', () => {
 
       await uut.pinLocalFile()
       assert.isTrue(spy.calledOnce)
+    })
+  })
+
+  describe('#pin-by-payment route', () => {
+    const TXID =
+      '52dd6c80fbdc93c79b2421fe3cb5e610f9ab41da629acc5fdf2943776445f6a9'
+
+    it('should register GET /ipfs/pin-by-payment/:txid on the controller', async () => {
+      const app = { use: () => {} }
+
+      // Stub before attach(): the router captures the controller method
+      // reference when the routes are attached.
+      const spy = sandbox.stub(uut.ipfsRESTController, 'pinByPayment').resolves()
+
+      uut.attach(app)
+
+      const layer = uut.router.stack.find(
+        (l) => l.path === '/ipfs/pin-by-payment/:txid'
+      )
+      assert.isOk(layer, 'pin-by-payment route is not registered')
+      assert.include(layer.methods, 'GET')
+
+      // Invoke the registered handler with a mock Koa context.
+      const ctx = mockContext()
+      ctx.params = { txid: TXID }
+      await layer.stack[0](ctx, () => {})
+
+      assert.isTrue(spy.calledOnce)
+      assert.deepEqual(spy.firstCall.args[0].params, { txid: TXID })
     })
   })
 })
