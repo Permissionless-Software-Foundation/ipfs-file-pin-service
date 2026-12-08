@@ -34,8 +34,8 @@ Companion documents:
 
 - Node.js **^20.16.0**, npm **^10.8.1**
 - MongoDB -- **8.0** as shipped in `production/docker/docker-compose.yml`.
-  mongoose 9 resolves a driver that refuses servers older than MongoDB 4.4, so
-  the `MongoDB 4.2+` line still in the README's Requirements section is stale.
+  mongoose 9 refuses servers older than MongoDB 4.4; the README now carries the
+  matching 4.4-floor / 8.0-shipped requirement.
 - Docker **^24.0.7** + Docker Compose **^1.27.4** for the production deployment
 - A BCH **mainnet** payout address you control
 
@@ -105,8 +105,12 @@ docker compose logs -f file-service
 Database URL: `config/env/production.js` defaults to
 `mongodb://172.17.0.1:5556/ipfs-file-pin-prod` (the compose port). Set `DBURL`
 explicitly in `start-production.sh` if your MongoDB lives elsewhere. (The
-README's Database table still says `5555`; trust `start-production.sh` and the
-compose file.)
+README's Database table matches: `5556`.)
+
+> Deviation flagged for owner decision: the shipped `start-production.sh`
+> exports `DBURL=mongodb://172.17.0.1:5556/ipfs-service-prod` — right port,
+> different DB name, and DBURL wins. Align the DB name here vs `start-production.sh`
+> before an operator relies on the documented backup/restore paths.
 
 ### 1.5 Verify the node answers
 
