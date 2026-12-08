@@ -8,7 +8,7 @@ import sinon from 'sinon'
 import cloneDeep from 'lodash.clonedeep'
 
 // Local libraries
-import IpfsUseCases from '../../../src/use-cases/ipfs.js'
+import IpfsUseCases, { TXID_COLLATION } from '../../../src/use-cases/ipfs.js'
 import adapters from '../mocks/adapters/index.js'
 import mockDataLib, { makeClaimTxDetails } from '../mocks/use-cases/ipfs-mock.js'
 import config from '../../../config/index.js'
@@ -914,6 +914,277 @@ describe('#ipfs-use-case', () => {
       // console.log('result: ', result)
 
       assert.equal(result.cid, cid)
+    })
+  })
+
+  describe('#getPinByPayment', () => {
+    const TXID =
+      '52dd6c80fbdc93c79b2421fe3cb5e610f9ab41da629acc5fdf2943776445f6a9'
+    const CID =
+      'bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44'
+    const CLAIM_TXID =
+      'f7883287aac6eb6e4158b5ccd5032b1c3a94eff2a877d4a7ba1429f595f94bad'
+
+    // In production findOne() returns a Mongoose Query, so the stub has to
+    // expose the .collation() link and resolve from there.
+    const stubLookup = (doc) => {
+      const query = { collation: sandbox.stub().resolves(doc) }
+      const findOneStub = sandbox
+        .stub(uut.adapters.localdb.Pins, 'findOne')
+        .returns(query)
+
+      return { findOneStub, query }
+    }
+
+    // A complete pin record, including every field the endpoint must hide.
+    const makeRecord = (overrides = {}) => ({
+      _id: '674f0f0f0f0f0f0f0f0f0f0f',
+      __v: 4,
+      proofOfBurnTxid: TXID,
+      cid: CID,
+      filename: 'c8-paid-trial.txt',
+      claimTxid: CLAIM_TXID,
+      pobTxDetails: { txid: TXID, vin: [], vout: [] },
+      claimTxDetails: { txid: CLAIM_TXID, vin: [], vout: [] },
+      paymentKind: 'bch-payment',
+      satsPaid: 546,
+      payoutAddress: 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr',
+      validClaim: true,
+      dataPinned: true,
+      address: 'bitcoincash:qzm2gcvptzr8kwyauztxep5p2sh5qqawzggdq90tqr',
+      recordTime: 1796338242161,
+      downloadTries: 2,
+      lastDownloadAttempt: 1796338242162,
+      nextRetryAt: 0,
+      fileSize: 49,
+      lighthouseStatus: 'uploaded',
+      lighthouseCid: null,
+      claimTxids: [CLAIM_TXID],
+      pobTxids: [],
+      tokensBurned: 0,
+      ...overrides
+    })
+
+    // Exactly the §2.3 field set for a Phase-1 record (no registry fields).
+    const PHASE_ONE_KEYS = [
+      'schemaVersion', 'success', 'paymentTxid', 'proofOfBurnTxid', 'cid',
+      'filename', 'claimTxid', 'pinStatus', 'validClaim', 'dataPinned',
+      'pinned', 'satsPaid', 'paid', 'payoutAddress', 'paymentKind', 'address',
+      'fileSize', 'recordTime', 'recordedAt', 'time', 'lighthouseStatus',
+      'lighthouseCid', 'downloadLink', 'viewLink'
+    ]
+
+    it('should throw a 422 error if the txid is missing or not a string', async () => {
+      for (const txid of [undefined, null, '', '   ', 42, {}, []]) {
+        try {
+          await uut.getPinByPayment({ txid })
+
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 422)
+          assert.include(err.message, 'txid is required')
+        }
+      }
+    })
+
+    it('should throw a 422 error for a malformed txid', async () => {
+      const malformed = [
+        'abc',
+        TXID.slice(0, 63), // 63 chars
+        `${TXID}0`, // 65 chars
+        'g'.repeat(64), // not hex
+        ' '.repeat(64), // whitespace only
+        '-'.repeat(64)
+      ]
+
+      for (const txid of malformed) {
+        try {
+          await uut.getPinByPayment({ txid })
+
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 422)
+        }
+      }
+    })
+
+    it('should echo the raw input in the 422 message', async () => {
+      try {
+        await uut.getPinByPayment({ txid: 'ABC' })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 422)
+        assert.include(
+          err.message,
+          'txid must be a 64-character hex transaction ID. Received: "ABC"'
+        )
+      }
+    })
+
+    it('should trim, lowercase and use the txid collation for the lookup', async () => {
+      const { findOneStub, query } = stubLookup(makeRecord())
+
+      await uut.getPinByPayment({ txid: `  ${TXID.toUpperCase()}  ` })
+
+      assert.isTrue(findOneStub.calledOnceWith({ proofOfBurnTxid: TXID }))
+      // The index is a collation index; a query without it is a collection scan.
+      assert.isTrue(query.collation.calledOnceWith(TXID_COLLATION))
+      assert.deepEqual(TXID_COLLATION, { locale: 'en', strength: 2 })
+    })
+
+    it('should accept a txid with a trailing space after trimming', async () => {
+      stubLookup(makeRecord())
+
+      const result = await uut.getPinByPayment({ txid: `${TXID} ` })
+
+      assert.equal(result.paymentTxid, TXID)
+    })
+
+    it('should throw a 404 error when no pin record exists', async () => {
+      stubLookup(null)
+
+      try {
+        await uut.getPinByPayment({ txid: TXID })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 404)
+        assert.include(err.message, TXID)
+        assert.include(err.message, 'No pin claim is backed by payment txid')
+      }
+    })
+
+    it('should return exactly the projected document and no internal fields', async () => {
+      stubLookup(makeRecord())
+
+      const result = await uut.getPinByPayment({ txid: TXID })
+
+      assert.deepEqual(Object.keys(result).sort(), [...PHASE_ONE_KEYS].sort())
+
+      // Internal bookkeeping and the raw TX objects must never be exposed.
+      for (const key of [
+        '_id', '__v', 'pobTxDetails', 'claimTxDetails', 'downloadTries',
+        'lastDownloadAttempt', 'nextRetryAt', 'claimTxids', 'pobTxids',
+        'tokensBurned'
+      ]) {
+        assert.notProperty(result, key, `unexpected field: ${key}`)
+      }
+    })
+
+    it('should alias the requested fields and render recordTime as ISO', async () => {
+      stubLookup(makeRecord())
+
+      const result = await uut.getPinByPayment({ txid: TXID })
+
+      assert.equal(result.schemaVersion, 1)
+      assert.isTrue(result.success)
+      assert.equal(result.paymentTxid, TXID)
+      assert.equal(result.proofOfBurnTxid, TXID)
+      assert.equal(result.cid, CID)
+      assert.equal(result.filename, 'c8-paid-trial.txt')
+      assert.equal(result.claimTxid, CLAIM_TXID)
+      assert.equal(result.validClaim, true)
+      assert.equal(result.dataPinned, true)
+      // Aliases requested by the handoff.
+      assert.equal(result.pinned, result.dataPinned)
+      assert.equal(result.paid, result.satsPaid)
+      assert.equal(result.time, result.recordTime)
+      assert.equal(result.satsPaid, 546)
+      assert.equal(result.paymentKind, 'bch-payment')
+      assert.equal(result.fileSize, 49)
+      assert.equal(
+        result.recordedAt,
+        new Date(1796338242161).toISOString()
+      )
+      assert.equal(result.lighthouseStatus, 'uploaded')
+      assert.isNull(result.lighthouseCid)
+    })
+
+    // §2.4 discriminator table. `validClaim: false` wins over `dataPinned`.
+    const pinStatusTable = [
+      [{ validClaim: true, dataPinned: true }, 'pinned'],
+      [{ validClaim: true, dataPinned: false }, 'awaiting-pin'],
+      [{ validClaim: null, dataPinned: true }, 'pending'],
+      [{ validClaim: null, dataPinned: false }, 'pending'],
+      [{ validClaim: false, dataPinned: true }, 'rejected'],
+      [{ validClaim: false, dataPinned: false }, 'rejected']
+    ]
+
+    for (const [overrides, expected] of pinStatusTable) {
+      it(`should map validClaim=${overrides.validClaim} dataPinned=${overrides.dataPinned} to ${expected}`, async () => {
+        stubLookup(makeRecord(overrides))
+
+        const result = await uut.getPinByPayment({ txid: TXID })
+
+        assert.equal(result.pinStatus, expected)
+      })
+    }
+
+    it('should include registry-tier provenance when the record has it', async () => {
+      stubLookup(makeRecord({
+        paymentKind: 'bch-pool',
+        registryTxid: 'aa'.repeat(32),
+        epochValidFromHeight: 812345,
+        epochSatsPerMb: 2000
+      }))
+
+      const result = await uut.getPinByPayment({ txid: TXID })
+
+      assert.equal(result.registryTxid, 'aa'.repeat(32))
+      assert.equal(result.epochValidFromHeight, 812345)
+      assert.equal(result.epochSatsPerMb, 2000)
+    })
+
+    it('should omit registry-tier fields for a Phase-1 record', async () => {
+      stubLookup(makeRecord())
+
+      const result = await uut.getPinByPayment({ txid: TXID })
+
+      assert.notProperty(result, 'registryTxid')
+      assert.notProperty(result, 'epochValidFromHeight')
+      assert.notProperty(result, 'epochSatsPerMb')
+    })
+
+    it('should build download and view links from config.domainName', async () => {
+      stubLookup(makeRecord())
+
+      const result = await uut.getPinByPayment({ txid: TXID })
+
+      assert.equal(
+        result.downloadLink,
+        `${config.domainName}/ipfs/download/${CID}`
+      )
+      assert.equal(result.viewLink, `${config.domainName}/ipfs/view/${CID}`)
+    })
+
+    it('should accept a Mongoose document via toObject()', async () => {
+      const record = makeRecord()
+      stubLookup({
+        _doc: record,
+        toObject () {
+          return record
+        }
+      })
+
+      const result = await uut.getPinByPayment({ txid: TXID })
+
+      assert.equal(result.cid, CID)
+    })
+
+    it('should rethrow an unexpected database error', async () => {
+      sandbox
+        .stub(uut.adapters.localdb.Pins, 'findOne')
+        .throws(new Error('boom'))
+
+      try {
+        await uut.getPinByPayment({ txid: TXID })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.message, 'boom')
+        assert.notProperty(err, 'status')
+      }
     })
   })
 

@@ -62,6 +62,7 @@ class IpfsRouter {
     this.router.get('/pool-registry', this.ipfsRESTController.getPoolRegistry)
     this.router.post('/pin-local-file', this.pinLocalFile)
     this.router.get('/pin-status/:cid', this.ipfsRESTController.pinStatus)
+    this.router.get('/pin-by-payment/:txid', this.ipfsRESTController.pinByPayment)
     this.router.get('/download/:cid', this.ipfsRESTController.downloadFile)
     this.router.get('/download/:cid/:name', this.ipfsRESTController.downloadFile)
     this.router.get('/node', this.ipfsRESTController.getThisNode)

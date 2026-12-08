@@ -198,6 +198,7 @@ The REST API is served on the configured `PORT` (default `5031`). Generated API 
 | POST   | `/ipfs/connect`            | Connect to a specific peer               |
 | POST   | `/ipfs/pin-claim`          | Submit a pin claim (webhook endpoint)    |
 | GET    | `/ipfs/pin-status/:cid`    | Get pin status for a CID                |
+| GET    | `/ipfs/pin-by-payment/:txid` | Get the pin claim backed by a BCH payment txid |
 | GET    | `/ipfs/pins/:page`         | List pins (paginated, 20 per page)       |
 | GET    | `/ipfs/unprocessed-pins`   | List unprocessed pin claims              |
 | POST   | `/ipfs/pin-local-file`     | Upload and pin a file via HTTP           |
