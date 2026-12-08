@@ -25,13 +25,13 @@ The service is activated by [psf-slp-indexer-g2](https://github.com/Permissionle
 - **Pin Renewals** -- Supports renewing pins with a new BCH payment and claim. Superseded payment txids (`proofOfBurnTxid` values, field name retained) are archived in `pobTxids`.
 - **Configurable Pricing** -- Pin price is the operator-configured `SATS_PER_MB` (satoshis per MB per year). `GET /ipfs/payment-address` publishes the payout address and rate to clients. There is no USD oracle and no token price feed.
 - **User Management** -- Built-in user authentication with JWT tokens and Passport.js.
-- **Periodic Maintenance** -- Timer-based controllers handle pin processing (every 10 minutes), usage cleanup (every hour), and automatic restarts (every 6 hours).
+- **Periodic Maintenance** -- Timer-based controllers handle pin processing and download-queue retries (on the `pinRetryIntervalMs` interval, 10 minutes by default and overridable with `PIN_RETRY_INTERVAL_MS`), a download-queue size report (every 2 minutes), usage cleanup (every hour), and a usage backup (every 10 minutes).
 
 ## Requirements
 
 - Node.js **^20.16.0**
 - npm **^10.8.1**
-- MongoDB **4.2+**
+- MongoDB **4.4+** (the shipped production compose image is MongoDB 8.0)
 - Docker **^24.0.7** (production deployment)
 - Docker Compose **^1.27.4** (production deployment)
 
@@ -50,7 +50,7 @@ This starts two containers:
 
 | Container              | Description                      | Ports                                      |
 |------------------------|----------------------------------|--------------------------------------------|
-| `mongo-file-service`   | MongoDB 4.2 database             | `5556` -> `27017`                          |
+| `mongo-file-service`   | MongoDB 8.0 database             | `5556` -> `27017`                          |
 | `file-service`         | Application server               | `5031` (REST), `4001` (TCP), `4003` (WS), `4005` (WebRTC) |
 
 - Bring containers down: `docker compose down`
@@ -182,7 +182,7 @@ the local pin. With no key configured, no HTTP request is made.
 |---------------|----------------------------------------------------|
 | Development   | `mongodb://localhost:27017/ipfs-file-pin-dev`      |
 | Test          | `mongodb://localhost:27017/ipfs-file-pin-test`     |
-| Production    | `mongodb://172.17.0.1:5555/ipfs-file-pin-prod` (or override with `DBURL`) |
+| Production    | `mongodb://172.17.0.1:5556/ipfs-file-pin-prod` (or override with `DBURL`) |
 
 ## REST API Endpoints
 
