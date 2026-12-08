@@ -36,6 +36,7 @@ class IpfsRESTControllerLib {
     this.handleError = this.handleError.bind(this)
     this.connect = this.connect.bind(this)
     this.pinClaim = this.pinClaim.bind(this)
+    this.pinByPayment = this.pinByPayment.bind(this)
     this.getPaymentAddress = this.getPaymentAddress.bind(this)
     this.getPoolRegistry = this.getPoolRegistry.bind(this)
     this.pinStatus = this.pinStatus.bind(this)
@@ -321,6 +322,91 @@ class IpfsRESTControllerLib {
       wlogger.error('Error in ipfs/controller.js/pinStatus():', err)
       // ctx.throw(422, err.message)
       this.handleError(ctx, err)
+    }
+  }
+
+  /**
+   * @api {get} /ipfs/pin-by-payment/:txid Get the pin claim backed by a payment txid
+   * @apiPermission public
+   * @apiName PinByPayment
+   * @apiGroup REST IPFS
+   *
+   * @apiDescription Returns a projected, versioned document for the pin claim
+   * whose BCH payment txid matches the `txid` path parameter. The txid is
+   * trimmed and lowercased before validation, so a checksum-less uppercase
+   * txid resolves too. Internal bookkeeping and the raw payment/claim TX
+   * objects are never included.
+   *
+   * @apiParam {String} txid 64-character hex BCH payment txid (required)
+   *
+   * @apiExample Example usage:
+   * curl -H "Content-Type: application/json" -X GET localhost:5031/ipfs/pin-by-payment/52dd6c80fbdc93c79b2421fe3cb5e610f9ab41da629acc5fdf2943776445f6a9
+   *
+   * @apiSuccess {Number} schemaVersion Document schema version (always 1)
+   * @apiSuccess {String} paymentTxid The BCH payment txid that bought the pin
+   * @apiSuccess {String} proofOfBurnTxid Same value (frozen wire/DB key)
+   * @apiSuccess {String} pinStatus pinned | awaiting-pin | pending | rejected
+   * @apiSuccess {Boolean} pinned Alias of dataPinned
+   * @apiSuccess {Number} paid Alias of satsPaid
+   * @apiSuccess {String} recordedAt recordTime as an ISO 8601 UTC string
+   *
+   * @apiSuccessExample {json} Success-Response:
+   *     HTTP/1.1 200 OK
+   *     {
+   *       "schemaVersion": 1,
+   *       "success": true,
+   *       "paymentTxid": "52dd6c80fbdc93c79b2421fe3cb5e610f9ab41da629acc5fdf2943776445f6a9",
+   *       "cid": "bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44",
+   *       "pinStatus": "pinned",
+   *       "pinned": true,
+   *       "paid": 546
+   *     }
+   *
+   * @apiError UnprocessableEntity txid is not a 64-character hex string
+   * @apiError NotFound No pin claim is backed by this payment txid
+   * @apiError InternalServerError Unexpected server error
+   *
+   * @apiErrorExample {json} Error-Response:
+   *     HTTP/1.1 404 Not Found
+   *     {
+   *       "success": false,
+   *       "status": 404,
+   *       "error": "Not Found",
+   *       "message": "No pin claim is backed by payment txid <txid>."
+   *     }
+   */
+  // Look up the pin claim that a BCH payment txid bought.
+  //
+  // This deliberately does not use handleError(): that defaults every unstamped
+  // error to 422, which would report an unreachable database as "your txid is
+  // unprocessable". Errors are returned as JSON objects so a `curl | jq` client
+  // never has to special-case an error body.
+  async pinByPayment (ctx) {
+    try {
+      const { txid } = ctx.params
+
+      const pin = await this.useCases.ipfs.getPinByPayment({ txid })
+
+      ctx.body = pin
+    } catch (err) {
+      wlogger.error('Error in ipfs/controller.js/pinByPayment():', err)
+
+      const status = err.status === 404 || err.status === 422 ? err.status : 500
+      const errorName = {
+        404: 'Not Found',
+        422: 'Unprocessable Entity',
+        500: 'Internal Server Error'
+      }
+
+      // Set the status *before* the body: Koa's body setter assigns 200 unless
+      // an explicit status was set first.
+      ctx.status = status
+      ctx.body = {
+        success: false,
+        status,
+        error: errorName[status],
+        message: err.message
+      }
     }
   }
 
