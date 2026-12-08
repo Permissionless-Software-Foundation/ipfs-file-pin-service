@@ -34,6 +34,7 @@ class FilePinRPC {
     this.pinClaim = this.pinClaim.bind(this)
     this.getPaymentAddress = this.getPaymentAddress.bind(this)
     this.getPinStatus = this.getPinStatus.bind(this)
+    this.getPinByPayment = this.getPinByPayment.bind(this)
   }
 
   // This is the top-level router for this library.
@@ -62,6 +63,8 @@ class FilePinRPC {
           return await this.getPaymentAddress(rpcData)
         case 'getPinStatus':
           return await this.getPinStatus(rpcData)
+        case 'getPinByPayment':
+          return await this.getPinByPayment(rpcData)
       }
     } catch (err) {
       console.error('Error in FilePinRPC/rpcRouter(): ', err)
@@ -298,6 +301,54 @@ class FilePinRPC {
         status: 422,
         message: err.message,
         endpoint: 'getPinStatus'
+      }
+    }
+  }
+
+  /**
+   * @api {JSON} /getPinByPayment Get the pin claim backed by a payment txid
+   * @apiPermission public
+   * @apiName GetPinByPayment
+   * @apiGroup JSON File Pin
+   *
+   * @apiExample Example usage:
+   * {"jsonrpc":"2.0","id":"123","method":"file-pin","params":{ "endpoint": "getPinByPayment", "txid": "52dd6c80fbdc93c79b2421fe3cb5e610f9ab41da629acc5fdf2943776445f6a9" }}
+   *
+   * @apiParam {String} txid       (required)
+   * @apiParam {string} endpoint      (required)
+   *
+   */
+  // Return the pin record backed by a BCH payment txid. The record fields are
+  // returned at the top level, so a consumer can relay the document untouched.
+  async getPinByPayment (rpcData) {
+    try {
+      const { txid } = rpcData.payload.params
+
+      const pin = await this.useCases.ipfs.getPinByPayment({ txid })
+
+      // Convert a Mongoose document to a plain object before spreading.
+      // ({...doc} on a Mongoose doc is empty; toObject() exposes the fields.)
+      const pinPlain = pin && typeof pin.toObject === 'function'
+        ? pin.toObject()
+        : pin
+
+      return {
+        ...pinPlain,
+        endpoint: 'getPinByPayment',
+        success: true,
+        status: 200,
+        message: 'pin claim backed by this payment txid'
+      }
+    } catch (err) {
+      console.error('Error in getPinByPayment(): ', err)
+
+      // Preserve meaningful statuses (404 for an unknown payment, 422 for a
+      // malformed txid) so a relaying consumer can pass them through.
+      return {
+        success: false,
+        status: err.status || 422,
+        message: err.message,
+        endpoint: 'getPinByPayment'
       }
     }
   }
