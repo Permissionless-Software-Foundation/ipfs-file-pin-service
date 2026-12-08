@@ -53,6 +53,10 @@ class IpfsUseCaseMock {
     return true
   }
 
+  async getPinByPayment () {
+    return true
+  }
+
   async downloadFile() {
     return true
   }
