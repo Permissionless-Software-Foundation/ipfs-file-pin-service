@@ -35,6 +35,7 @@ class FilePinRPC {
     this.getPaymentAddress = this.getPaymentAddress.bind(this)
     this.getPinStatus = this.getPinStatus.bind(this)
     this.getPinByPayment = this.getPinByPayment.bind(this)
+    this.getPinByClaim = this.getPinByClaim.bind(this)
   }
 
   // This is the top-level router for this library.
@@ -65,6 +66,8 @@ class FilePinRPC {
           return await this.getPinStatus(rpcData)
         case 'getPinByPayment':
           return await this.getPinByPayment(rpcData)
+        case 'getPinByClaim':
+          return await this.getPinByClaim(rpcData)
       }
     } catch (err) {
       console.error('Error in FilePinRPC/rpcRouter(): ', err)
@@ -349,6 +352,57 @@ class FilePinRPC {
         status: err.status || 422,
         message: err.message,
         endpoint: 'getPinByPayment'
+      }
+    }
+  }
+
+  /**
+   * @api {JSON} /getPinByClaim Get the pin claim with a given claim txid
+   * @apiPermission public
+   * @apiName GetPinByClaim
+   * @apiGroup JSON File Pin
+   *
+   * @apiExample Example usage:
+   * {"jsonrpc":"2.0","id":"123","method":"file-pin","params":{ "endpoint": "getPinByClaim", "txid": "f7883287aac6eb6e4158b5ccd5032b1c3a94eff2a877d4a7ba1429f595f94bad" }}
+   *
+   * @apiParam {String} txid       (required)
+   * @apiParam {string} endpoint      (required)
+   *
+   */
+  // Return the pin record whose claim txid matches. A PS010 claim names its
+  // payment in its OP_RETURN and does not spend it, so the consumer cannot
+  // resolve a claim txid through vin[0]; this exact-match lookup is the
+  // authoritative path. The record fields are returned at the top level, so a
+  // consumer can relay the document untouched.
+  async getPinByClaim (rpcData) {
+    try {
+      const { txid } = rpcData.payload.params
+
+      const pin = await this.useCases.ipfs.getPinByClaim({ txid })
+
+      // Convert a Mongoose document to a plain object before spreading.
+      // ({...doc} on a Mongoose doc is empty; toObject() exposes the fields.)
+      const pinPlain = pin && typeof pin.toObject === 'function'
+        ? pin.toObject()
+        : pin
+
+      return {
+        ...pinPlain,
+        endpoint: 'getPinByClaim',
+        success: true,
+        status: 200,
+        message: 'pin claim with this claim txid'
+      }
+    } catch (err) {
+      console.error('Error in getPinByClaim(): ', err)
+
+      // Preserve meaningful statuses (404 for an unknown claim, 422 for a
+      // malformed txid) so a relaying consumer can pass them through.
+      return {
+        success: false,
+        status: err.status || 422,
+        message: err.message,
+        endpoint: 'getPinByClaim'
       }
     }
   }

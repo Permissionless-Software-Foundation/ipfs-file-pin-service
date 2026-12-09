@@ -1188,6 +1188,115 @@ describe('#ipfs-use-case', () => {
     })
   })
 
+  describe('#getPinByClaim', () => {
+    const PAYMENT_TXID =
+      '52dd6c80fbdc93c79b2421fe3cb5e610f9ab41da629acc5fdf2943776445f6a9'
+    const CLAIM_TXID =
+      'f7883287aac6eb6e4158b5ccd5032b1c3a94eff2a877d4a7ba1429f595f94bad'
+    const CID =
+      'bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44'
+
+    // In production findOne() returns a Mongoose Query, so the stub has to
+    // expose the .collation() link and resolve from there.
+    const stubLookup = (doc) => {
+      const query = { collation: sandbox.stub().resolves(doc) }
+      const findOneStub = sandbox
+        .stub(uut.adapters.localdb.Pins, 'findOne')
+        .returns(query)
+
+      return { findOneStub, query }
+    }
+
+    const makeRecord = (overrides = {}) => ({
+      proofOfBurnTxid: PAYMENT_TXID,
+      cid: CID,
+      filename: 'c8-paid-trial.txt',
+      claimTxid: CLAIM_TXID,
+      validClaim: true,
+      dataPinned: true,
+      satsPaid: 546,
+      payoutAddress: 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr',
+      paymentKind: 'bch-payment',
+      fileSize: 49,
+      recordTime: 1796338242161,
+      ...overrides
+    })
+
+    it('should look up the pin by exact claim txid with the txid collation', async () => {
+      const { findOneStub, query } = stubLookup(makeRecord())
+
+      const result = await uut.getPinByClaim({ txid: `  ${CLAIM_TXID.toUpperCase()}  ` })
+
+      assert.isTrue(findOneStub.calledOnceWith({ claimTxid: CLAIM_TXID }))
+      assert.isTrue(query.collation.calledOnceWith(TXID_COLLATION))
+      assert.equal(result.claimTxid, CLAIM_TXID)
+      assert.equal(result.paymentTxid, PAYMENT_TXID)
+      assert.equal(result.cid, CID)
+      assert.equal(result.pinStatus, 'pinned')
+    })
+
+    it('should throw a 422 error if the txid is missing or not a string', async () => {
+      for (const txid of [undefined, null, '', '   ', 42, {}, []]) {
+        try {
+          await uut.getPinByClaim({ txid })
+
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 422)
+          assert.include(err.message, 'txid is required')
+        }
+      }
+    })
+
+    it('should throw a 422 error for a malformed txid', async () => {
+      const malformed = [
+        'abc',
+        CLAIM_TXID.slice(0, 63),
+        `${CLAIM_TXID}0`,
+        'g'.repeat(64)
+      ]
+
+      for (const txid of malformed) {
+        try {
+          await uut.getPinByClaim({ txid })
+
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 422)
+        }
+      }
+    })
+
+    it('should throw a 404 error when no pin record has the claim txid', async () => {
+      stubLookup(null)
+
+      try {
+        await uut.getPinByClaim({ txid: CLAIM_TXID })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 404)
+        assert.include(err.message, CLAIM_TXID)
+        assert.include(err.message, 'No pin claim has claim txid')
+      }
+    })
+
+    it('should rethrow an unexpected database error', async () => {
+      sandbox
+        .stub(uut.adapters.localdb.Pins, 'findOne')
+        .throws(new Error('boom'))
+
+      try {
+        await uut.getPinByClaim({ txid: CLAIM_TXID })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.message, 'boom')
+        assert.notProperty(err, 'status')
+      }
+    })
+  })
+
   describe('#downloadFile', () => {
     it('should throw error if CID is not provided', async () => {
       try {

@@ -57,6 +57,10 @@ class IpfsUseCaseMock {
     return true
   }
 
+  async getPinByClaim () {
+    return true
+  }
+
   async downloadFile() {
     return true
   }

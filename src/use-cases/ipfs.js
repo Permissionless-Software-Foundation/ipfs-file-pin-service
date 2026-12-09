@@ -164,6 +164,7 @@ class IpfsUseCases {
     this.removePinFromTracker = this.removePinFromTracker.bind(this)
     this.getPinStatus = this.getPinStatus.bind(this)
     this.getPinByPayment = this.getPinByPayment.bind(this)
+    this.getPinByClaim = this.getPinByClaim.bind(this)
     this.downloadFile = this.downloadFile.bind(this)
     this.downloadCid = this.downloadCid.bind(this)
     this.getPinClaims = this.getPinClaims.bind(this)
@@ -1828,6 +1829,59 @@ class IpfsUseCases {
       return this._formatPinByPayment(pin)
     } catch (err) {
       console.error('Error in use-cases/ipfs.js/getPinByPayment(): ', err)
+      throw err
+    }
+  }
+
+  // This is called by the getPinByClaim JSON-RPC case (used by the consumer
+  // relay when it resolves a claim txid). A PS010 claim names its payment in
+  // the claim OP_RETURN; it does not spend the payment, so the payment txid
+  // cannot be recovered from vin[0]. The pin record carries the claim txid, so
+  // this is an exact-match lookup on that field.
+  //
+  // Claims are unique on-chain. A renewal mints a NEW claim txid and therefore
+  // inserts a new row, so one payment txid can appear with an old and a new
+  // claimTxid across two records. An exact claimTxid match is deterministic;
+  // there is deliberately no "latest wins" logic here.
+  async getPinByClaim (inObj = {}) {
+    try {
+      const raw = inObj.txid
+
+      // BCH txids are hex and case-insensitive, so normalize before validating:
+      // a pasted UPPERCASE txid must resolve, and a trailing space must not 422.
+      const txid = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+
+      if (!txid) {
+        const err = new Error('txid is required.')
+        err.status = 422
+        throw err
+      }
+
+      if (!/^[0-9a-f]{64}$/.test(txid)) {
+        const err = new Error(
+          `txid must be a 64-character hex transaction ID. Received: "${raw}"`
+        )
+        err.status = 422
+        throw err
+      }
+
+      const Pins = this.adapters.localdb.Pins
+
+      // The supporting index is a *collation* index, so the query has to carry
+      // the same collation (see TXID_COLLATION above). Do not replace this
+      // with a case-insensitive $regex: this route is public and hot.
+      const pin = await Pins.findOne({ claimTxid: txid })
+        .collation(TXID_COLLATION)
+
+      if (!pin) {
+        const err = new Error(`No pin claim has claim txid ${txid}.`)
+        err.status = 404
+        throw err
+      }
+
+      return this._formatPinByPayment(pin)
+    } catch (err) {
+      console.error('Error in use-cases/ipfs.js/getPinByClaim(): ', err)
       throw err
     }
   }
