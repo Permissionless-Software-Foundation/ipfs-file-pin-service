@@ -20,6 +20,56 @@ dated by guesswork; if a date can not be read from git, the entry says
 
 ## Unreleased
 
+### Added -- `getPinByClaim` RPC + C1 claim-txid unique index (migration-only)
+
+**What changed:** a `getPinByClaim` JSON-RPC case resolves a pin from its BCH
+**claim** txid (an exact `claimTxid` match with the txid collation). PS010
+claims name their payment in an OP_RETURN rather than spending it, so a claim
+cannot be resolved through `vin[0]`.
+
+Two things make that lookup deterministic rather than lucky:
+
+- `processPinClaim()` now refuses to mint a second row for a claim txid that is
+  already recorded (same CID -> idempotent retry, different CID -> soft reject
+  `C1`), and answers a duplicate-key insert from a concurrent retry
+  idempotently.
+- `scripts/dedupe-claim-txid.js` (also `npm run dedupe:claim-txid`) dedupes
+  existing duplicate `claimTxid` rows and then creates the case-insensitive
+  unique partial index `claimTxid_unique_ci`. It is the claim-side companion to
+  the v2.5.0 F9 payment migration: same safety model, same "migration-only,
+  never declared in the schema" rule, but **not** the same keep policy (see
+  below).
+
+**Keep policy (differs from F9 on purpose):** claim-txid duplicates are the
+same claim in different states (pending / awaiting-pin / pinned), so F9's
+"earliest row wins" would keep `pending` and delete `pinned`, silently
+downgrading a receipt while the chain still shows a real, paid claim. The
+migration instead keeps strongest evidence first: `pinStatus`
+(`pinned` > `awaiting-pin` > `pending` > `rejected`, derived by the same
+`src/entities/pin-status.js` helper the API uses) -> `validClaim: true` ->
+earliest `recordTime` -> `_id`. Every dropped duplicate is recorded in a
+reconciliation artifact (`claimTxid`, `kept`, `dropped`, `differingFields`) in
+a JSON-lines audit log written *before* the first delete; the dry run counts
+them. Two `pinned` rows for one claim txid with **different CIDs** are an
+integrity finding, not a duplicate: the script prints a FINDING block and
+`--apply` refuses to run (no deletes, no index) until a human resolves it.
+
+**Why:** a claim retry submits the same on-chain claim txid twice, so two rows
+can carry the same `claimTxid` (e.g. pending vs pinned). `findOne({claimTxid})`
+without a unique index is non-deterministic; on-chain uniqueness is not a
+substitute for a database invariant.
+
+**Operator impact:** `migration` (optional until the lookup is load-bearing).
+The new index is **not** declared in the Mongoose schema - mongoose `autoIndex`
+on a dirty DB would break startup, and a schema-declared non-unique index would
+collide with the migration's index. Run the dry run against a staging copy of
+the production dump first; see `dev-docs/claim-txid-dedupe-migration.md`. Keep
+the reconciliation log (`--audit-log`, default
+`./claim-txid-dedupe-audit.jsonl`) with the release artifacts - it is the only
+record of which duplicate row was dropped and why. The F9 payment
+index/migration is untouched (`proofOfBurnTxid_unique_ci` and
+`claimTxid_unique_ci` have distinct names and do not collide).
+
 ### Added -- `GET /ipfs/pin-by-payment/:txid` (PR #92, pending merge)
 
 **What changed:** a public, read-only verifiability route. Given the BCH

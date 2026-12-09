@@ -532,6 +532,198 @@ describe('#ipfs-use-case', () => {
         }
       })
     })
+
+    describe('#claim txid idempotency (C1)', () => {
+      const CID_A = inObj.cid
+      const CID_B = 'bafybeibnmm4t6vw7xw5v6wv6wv6wv6wv6wv6wv6wv6wv6wv6wv6wv6wv'
+      const CLAIM_A = 'aa'.repeat(32)
+      const CLAIM_A_UPPER = CLAIM_A.toUpperCase()
+      const payment = mockDataLib.paymentValidTxDetails
+      const paymentTxid = payment.txid
+
+      // Minimal in-memory stand-in for the Mongoose Pins model. It answers the
+      // three lookups processPinClaim() performs: by payment txid (F9), by
+      // claim txid (C1) and by CID.
+      function makePinsMock (store) {
+        return class PinsMock {
+          constructor (data) {
+            Object.assign(this, data)
+            if (!Array.isArray(this.claimTxids)) this.claimTxids = []
+            if (!Array.isArray(this.pobTxids)) this.pobTxids = []
+            this.save = sandbox.stub().callsFake(async () => this)
+            store.push(this)
+          }
+
+          static async findOne (query) {
+            const matches = (record) => {
+              if (typeof query.cid === 'string') return record.cid === query.cid
+              if (typeof query.proofOfBurnTxid === 'string') {
+                return record.proofOfBurnTxid === query.proofOfBurnTxid
+              }
+              if (typeof query.claimTxid === 'string') {
+                return typeof record.claimTxid === 'string' &&
+                  record.claimTxid.toLowerCase() === query.claimTxid.toLowerCase()
+              }
+              const filter = query.proofOfBurnTxid || query.claimTxid
+              if (filter && filter.$regex) {
+                const re = new RegExp(filter.$regex, filter.$options || '')
+                const field = query.claimTxid ? 'claimTxid' : 'proofOfBurnTxid'
+                return typeof record[field] === 'string' && re.test(record[field])
+              }
+              return false
+            }
+
+            return store.find(matches) || null
+          }
+        }
+      }
+
+      function stubWallet (claimsByTxid) {
+        const byTxid = new Map(
+          Object.entries(claimsByTxid).map(([txid, details]) => [txid.toLowerCase(), details])
+        )
+
+        sandbox.stub(uut.wallet.bchjs.Util, 'sleep').resolves()
+        sandbox.stub(uut.wallet, 'getTxData').callsFake(async ([txid]) => {
+          if (txid.toLowerCase() === paymentTxid.toLowerCase()) return [payment]
+          const claimTx = byTxid.get(txid.toLowerCase())
+          return claimTx ? [claimTx] : []
+        })
+        sandbox.stub(uut, 'pinCid').resolves()
+      }
+
+      function claim (cid, claimTxid) {
+        return makeClaimTxDetails({ paymentTxid, claimTxid, cid })
+      }
+
+      let origPins
+
+      beforeEach(() => {
+        origPins = uut.adapters.localdb.Pins
+      })
+
+      afterEach(() => {
+        uut.adapters.localdb.Pins = origPins
+      })
+
+      it('should submit the same claim twice and create only one row with an idempotent response', async () => {
+        stubWallet({ [CLAIM_A]: claim(CID_A, CLAIM_A) })
+
+        const store = []
+        uut.adapters.localdb.Pins = makePinsMock(store)
+
+        const request = { ...inObj, cid: CID_A, claimTxid: CLAIM_A }
+        const first = await uut.processPinClaim(request)
+        const second = await uut.processPinClaim(request)
+
+        // (a) One claim txid, one row: the retry updated the record in place.
+        assert.lengthOf(store, 1)
+        assert.equal(store[0].claimTxid, CLAIM_A)
+        assert.equal(store[0].cid, CID_A)
+
+        // (b) Idempotent response: the retry returns the same result.
+        assert.equal(first.success, true)
+        assert.deepEqual(second, first)
+      })
+
+      it('should treat a re-cased duplicate claim txid as the same claim', async () => {
+        stubWallet({ [CLAIM_A]: claim(CID_A, CLAIM_A) })
+
+        const store = []
+        uut.adapters.localdb.Pins = makePinsMock(store)
+
+        const first = await uut.processPinClaim({ ...inObj, cid: CID_A, claimTxid: CLAIM_A })
+        assert.equal(first.success, true)
+
+        // BCH txids are case-insensitive hex: re-casing must not mint a row.
+        const second = await uut.processPinClaim({ ...inObj, cid: CID_A, claimTxid: CLAIM_A_UPPER })
+
+        assert.equal(second.success, true)
+        assert.lengthOf(store, 1)
+        assert.equal(store[0].claimTxid, CLAIM_A)
+      })
+
+      it('should fail closed when a claim txid is already recorded against another CID', async () => {
+        stubWallet({ [CLAIM_A]: claim(CID_A, CLAIM_A) })
+
+        const store = []
+        const PinsMock = makePinsMock(store)
+        uut.adapters.localdb.Pins = PinsMock
+
+        // A row already holds CLAIM_A for CID_A. Its payment txid differs, so
+        // the F9 payment lookup cannot see it: the C1 claim guard must. (The
+        // mock constructor pushes the record into the store itself.)
+        // eslint-disable-next-line no-new
+        new PinsMock({ cid: CID_A, claimTxid: CLAIM_A, proofOfBurnTxid: 'bb'.repeat(32) })
+
+        const result = await uut.processPinClaim({ ...inObj, cid: CID_B, claimTxid: CLAIM_A })
+
+        assert.equal(result.success, false)
+        assert.include(result.details, 'C1')
+        assert.include(result.details, CLAIM_A)
+        assert.include(result.details, CID_A)
+        assert.lengthOf(store, 1)
+      })
+
+      it('should answer a concurrent duplicate insert idempotently (unique index)', async () => {
+        stubWallet({ [CLAIM_A]: claim(CID_A, CLAIM_A) })
+
+        const existing = {
+          cid: CID_A,
+          claimTxid: CLAIM_A,
+          proofOfBurnTxid: paymentTxid,
+          validClaim: null,
+          dataPinned: false
+        }
+        let insertFailed = false
+
+        class PinsMock {
+          constructor (data) { Object.assign(this, data) }
+
+          async save () {
+            insertFailed = true
+            const err = new Error('E11000 duplicate key error collection: pins index: claimTxid_unique_ci')
+            err.code = 11000
+            throw err
+          }
+
+          static async findOne (query) {
+            // Before the insert attempt nothing is visible (the concurrent
+            // writer had not committed); afterwards the winning row is.
+            if (query.claimTxid === undefined) return null
+            return insertFailed ? existing : null
+          }
+        }
+        uut.adapters.localdb.Pins = PinsMock
+
+        const result = await uut.processPinClaim({ ...inObj, cid: CID_A, claimTxid: CLAIM_A })
+
+        assert.equal(result.success, true)
+        assert.include(result.details, 'Pinned new file with CID')
+      })
+
+      it('should still rethrow an unrelated save error', async () => {
+        stubWallet({ [CLAIM_A]: claim(CID_A, CLAIM_A) })
+        sandbox.stub(console, 'error')
+
+        class PinsMock {
+          constructor (data) { Object.assign(this, data) }
+
+          async save () { throw new Error('disk on fire') }
+
+          static async findOne () { return null }
+        }
+        uut.adapters.localdb.Pins = PinsMock
+
+        try {
+          await uut.processPinClaim({ ...inObj, cid: CID_A, claimTxid: CLAIM_A })
+
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.message, 'disk on fire')
+        }
+      })
+    })
   })
 
   describe('#handleRenewal', () => {
@@ -1179,6 +1371,115 @@ describe('#ipfs-use-case', () => {
 
       try {
         await uut.getPinByPayment({ txid: TXID })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.message, 'boom')
+        assert.notProperty(err, 'status')
+      }
+    })
+  })
+
+  describe('#getPinByClaim', () => {
+    const PAYMENT_TXID =
+      '52dd6c80fbdc93c79b2421fe3cb5e610f9ab41da629acc5fdf2943776445f6a9'
+    const CLAIM_TXID =
+      'f7883287aac6eb6e4158b5ccd5032b1c3a94eff2a877d4a7ba1429f595f94bad'
+    const CID =
+      'bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44'
+
+    // In production findOne() returns a Mongoose Query, so the stub has to
+    // expose the .collation() link and resolve from there.
+    const stubLookup = (doc) => {
+      const query = { collation: sandbox.stub().resolves(doc) }
+      const findOneStub = sandbox
+        .stub(uut.adapters.localdb.Pins, 'findOne')
+        .returns(query)
+
+      return { findOneStub, query }
+    }
+
+    const makeRecord = (overrides = {}) => ({
+      proofOfBurnTxid: PAYMENT_TXID,
+      cid: CID,
+      filename: 'c8-paid-trial.txt',
+      claimTxid: CLAIM_TXID,
+      validClaim: true,
+      dataPinned: true,
+      satsPaid: 546,
+      payoutAddress: 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr',
+      paymentKind: 'bch-payment',
+      fileSize: 49,
+      recordTime: 1796338242161,
+      ...overrides
+    })
+
+    it('should look up the pin by exact claim txid with the txid collation', async () => {
+      const { findOneStub, query } = stubLookup(makeRecord())
+
+      const result = await uut.getPinByClaim({ txid: `  ${CLAIM_TXID.toUpperCase()}  ` })
+
+      assert.isTrue(findOneStub.calledOnceWith({ claimTxid: CLAIM_TXID }))
+      assert.isTrue(query.collation.calledOnceWith(TXID_COLLATION))
+      assert.equal(result.claimTxid, CLAIM_TXID)
+      assert.equal(result.paymentTxid, PAYMENT_TXID)
+      assert.equal(result.cid, CID)
+      assert.equal(result.pinStatus, 'pinned')
+    })
+
+    it('should throw a 422 error if the txid is missing or not a string', async () => {
+      for (const txid of [undefined, null, '', '   ', 42, {}, []]) {
+        try {
+          await uut.getPinByClaim({ txid })
+
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 422)
+          assert.include(err.message, 'txid is required')
+        }
+      }
+    })
+
+    it('should throw a 422 error for a malformed txid', async () => {
+      const malformed = [
+        'abc',
+        CLAIM_TXID.slice(0, 63),
+        `${CLAIM_TXID}0`,
+        'g'.repeat(64)
+      ]
+
+      for (const txid of malformed) {
+        try {
+          await uut.getPinByClaim({ txid })
+
+          assert.fail('Unexpected code path')
+        } catch (err) {
+          assert.equal(err.status, 422)
+        }
+      }
+    })
+
+    it('should throw a 404 error when no pin record has the claim txid', async () => {
+      stubLookup(null)
+
+      try {
+        await uut.getPinByClaim({ txid: CLAIM_TXID })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 404)
+        assert.include(err.message, CLAIM_TXID)
+        assert.include(err.message, 'No pin claim has claim txid')
+      }
+    })
+
+    it('should rethrow an unexpected database error', async () => {
+      sandbox
+        .stub(uut.adapters.localdb.Pins, 'findOne')
+        .throws(new Error('boom'))
+
+      try {
+        await uut.getPinByClaim({ txid: CLAIM_TXID })
 
         assert.fail('Unexpected code path')
       } catch (err) {

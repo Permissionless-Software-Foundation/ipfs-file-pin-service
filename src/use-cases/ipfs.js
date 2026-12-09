@@ -25,6 +25,7 @@ import Stream, { Duplex } from 'stream'
 import fs from 'fs'
 // Local libraries
 import PinEntity from '../entities/pin.js'
+import { derivePinStatus } from '../entities/pin-status.js'
 import config from '../../config/index.js'
 import LocalPinsEntity from '../entities/local-pins.js'
 import { sumSatsToPayout, validatePayment, normalizeMainnetAddress } from './bch-payment.js'
@@ -164,6 +165,7 @@ class IpfsUseCases {
     this.removePinFromTracker = this.removePinFromTracker.bind(this)
     this.getPinStatus = this.getPinStatus.bind(this)
     this.getPinByPayment = this.getPinByPayment.bind(this)
+    this.getPinByClaim = this.getPinByClaim.bind(this)
     this.downloadFile = this.downloadFile.bind(this)
     this.downloadCid = this.downloadCid.bind(this)
     this.getPinClaims = this.getPinClaims.bind(this)
@@ -787,6 +789,39 @@ class IpfsUseCases {
         }
       }
 
+      // PS010 C1: one claim txid may back only one pin row. A claim retry
+      // re-submits the same on-chain claim txid, so without this guard a second
+      // submission could mint a second row for the same claim: the F9 check
+      // above only binds a payment txid to a CID, and the CID lookup below only
+      // finds a row for the *same* CID. The determinism of this lookup comes
+      // from the unique partial collation index on `claimTxid` installed by
+      // scripts/dedupe-claim-txid.js (migration-only, never declared in the
+      // schema), exactly like the F9 payment migration. A renewal mints a NEW
+      // claim txid, so no row carries it yet and the renewal path is unaffected.
+      //
+      // BCH txids are case-insensitive hex: the exact lookup mirrors the
+      // indexed query, and the fallback case-insensitive lookup prevents
+      // re-casing a known claim txid to dodge the check (same as F9).
+      let existingClaim = await Pins.findOne({ claimTxid })
+      if (!existingClaim) {
+        existingClaim = await Pins.findOne({
+          claimTxid: { $regex: `^${claimTxid}$`, $options: 'i' }
+        })
+      }
+      if (existingClaim) {
+        const existingClaimCid = existingClaim.cid
+        // The same claim replayed for the SAME CID is a retry: fall through so
+        // the existing row is updated in place and never duplicated. A record
+        // with no CID, or one that names a different CID, cannot be the same
+        // claim: fail closed.
+        if (!existingClaimCid || existingClaimCid.toLowerCase() !== cid.toLowerCase()) {
+          return {
+            success: false,
+            details: `C1: Claim TX ${claimTxid} is already recorded against CID ${existingClaimCid}. One claim txid may back only one pin record.`
+          }
+        }
+      }
+
       // Update dbModel if it exists and update renewal data if applicable.
       await this.handleRenewal(
         { ...inObj, satsPaid: payment.satsPaid, payoutAddress, paymentKind, registryTxid, epochValidFromHeight, epochSatsPerMb },
@@ -851,9 +886,27 @@ class IpfsUseCases {
         await dbModel.save()
       } else {
         // Create the database model for this pin claim.
-        dbModel = new Pins(dbModelInput)
-        await dbModel.save()
-        console.log('Pin Claim added to database.')
+        try {
+          dbModel = new Pins(dbModelInput)
+          await dbModel.save()
+          console.log('Pin Claim added to database.')
+        } catch (err) {
+          // Two retries of the same claim can race past the guard above. The
+          // unique claimTxid index (installed by scripts/dedupe-claim-txid.js)
+          // rejects the loser; answer it like the retry it is instead of
+          // failing the request.
+          if (err && (err.code === 11000 || err.code === 11001)) {
+            const racedClaim = await Pins.findOne({ claimTxid })
+            if (racedClaim && racedClaim.cid && racedClaim.cid.toLowerCase() === cid.toLowerCase()) {
+              console.log(`Claim TX ${claimTxid} was already recorded by a concurrent retry.`)
+              return {
+                success: true,
+                details: `Pinned new file with CID: ${cid}`
+              }
+            }
+          }
+          throw err
+        }
       }
 
       // Do not await, so that the process is not blocked
@@ -1832,6 +1885,69 @@ class IpfsUseCases {
     }
   }
 
+  // This is called by the getPinByClaim JSON-RPC case (used by the consumer
+  // relay when it resolves a claim txid). A PS010 claim names its payment in
+  // the claim OP_RETURN; it does not spend the payment, so the payment txid
+  // cannot be recovered from vin[0]. The pin record carries the claim txid, so
+  // this is an exact-match lookup on that field.
+  //
+  // Claims are unique on-chain, but the determinism of this lookup must not
+  // depend on that: a claim retry submits the same claim txid twice, so two
+  // rows could otherwise carry the same `claimTxid`. processPinClaim() guards
+  // against minting that second row (C1), and the unique partial collation
+  // index `claimTxid_unique_ci` from scripts/dedupe-claim-txid.js enforces one
+  // row per claim txid at the database level. The index is migration-only and
+  // is deliberately not declared in the schema (mongoose autoIndex on a dirty
+  // DB would break startup).
+  //
+  // A renewal mints a NEW claim txid and advances it on the SAME row
+  // (handleRenewal); the superseded claim txid goes to the `claimTxids`
+  // history, which this lookup deliberately does not search. An exact
+  // claimTxid match is deterministic given the unique index; there is
+  // deliberately no "latest wins" logic here.
+  async getPinByClaim (inObj = {}) {
+    try {
+      const raw = inObj.txid
+
+      // BCH txids are hex and case-insensitive, so normalize before validating:
+      // a pasted UPPERCASE txid must resolve, and a trailing space must not 422.
+      const txid = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+
+      if (!txid) {
+        const err = new Error('txid is required.')
+        err.status = 422
+        throw err
+      }
+
+      if (!/^[0-9a-f]{64}$/.test(txid)) {
+        const err = new Error(
+          `txid must be a 64-character hex transaction ID. Received: "${raw}"`
+        )
+        err.status = 422
+        throw err
+      }
+
+      const Pins = this.adapters.localdb.Pins
+
+      // The supporting index is a *collation* index, so the query has to carry
+      // the same collation (see TXID_COLLATION above). Do not replace this
+      // with a case-insensitive $regex: this route is public and hot.
+      const pin = await Pins.findOne({ claimTxid: txid })
+        .collation(TXID_COLLATION)
+
+      if (!pin) {
+        const err = new Error(`No pin claim has claim txid ${txid}.`)
+        err.status = 404
+        throw err
+      }
+
+      return this._formatPinByPayment(pin)
+    } catch (err) {
+      console.error('Error in use-cases/ipfs.js/getPinByClaim(): ', err)
+      throw err
+    }
+  }
+
   // Format a pin record for the /ipfs/pin-by-payment/:txid document.
   // Only the fields named here are returned. The raw payment and claim TX
   // objects (pobTxDetails, claimTxDetails, ~5 KB each) and the internal retry
@@ -1850,9 +1966,10 @@ class IpfsUseCases {
 
     // §2.4: `validClaim: false` wins over `dataPinned` — a rejected claim never
     // becomes `pinned`. `null`/undefined means validation has not finished.
-    let pinStatus = dataPinned ? 'pinned' : 'awaiting-pin'
-    if (validClaim === false) pinStatus = 'rejected'
-    if (validClaim === null || validClaim === undefined) pinStatus = 'pending'
+    // The derivation lives in src/entities/pin-status.js so that
+    // scripts/dedupe-claim-txid.js ranks a duplicate row exactly as this
+    // document reports it.
+    const pinStatus = derivePinStatus({ dataPinned, validClaim })
 
     const out = {
       schemaVersion: 1,
