@@ -14,14 +14,7 @@ const Pin = new mongoose.Schema({
   proofOfBurnTxid: { type: String },
   cid: { type: String },
   filename: { type: String },
-  // Indexed for the getPinByClaim lookup. The collation must match
-  // TXID_COLLATION in src/use-cases/ipfs.js so that query can use this index.
-  // Not unique: a renewal mints a new claim txid, and legacy rows can retain
-  // an older claim txid.
-  claimTxid: {
-    type: String,
-    index: { collation: { locale: 'en', strength: 2 } }
-  },
+  claimTxid: { type: String },
   // Historical name (frozen key); holds the BCH payment TX data.
   pobTxDetails: { type: Object },
   claimTxDetails: { type: Object },
