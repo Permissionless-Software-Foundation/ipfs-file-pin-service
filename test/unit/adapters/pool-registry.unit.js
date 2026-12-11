@@ -11,7 +11,7 @@ import { assert } from 'chai'
 import sinon from 'sinon'
 
 // Shared PS010 codec (the production decoder is imported, never copied).
-import { encodeAnnouncement } from 'psffpp-payments/lib/pool-registry/index.js'
+import { encodeAnnouncement } from 'psffpp-payments'
 
 // Local libraries
 import PoolRegistry from '../../../src/adapters/pool-registry.js'

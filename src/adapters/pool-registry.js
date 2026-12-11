@@ -18,11 +18,13 @@
 */
 
 // Shared PS010 registry codec. Decode is imported, never reimplemented.
+// Imported from the package entry point: psffpp-payments exports only '.',
+// './package.json', './artifacts/*' and './contracts/*'.
 import {
   decodeAnnouncement,
   isPsP1,
   ZERO_TXID
-} from 'psffpp-payments/lib/pool-registry/index.js'
+} from 'psffpp-payments'
 
 // Local libraries
 import config from '../../config/index.js'

@@ -25,7 +25,7 @@ There are **two BCH validation tiers**:
 
 Primary implementation: `src/use-cases/ipfs.js` (`processPinClaim`, `pinCid`, `pinCidForTimerController`, `_tryToGetCid`), with the payment rules in
 `src/use-cases/bch-payment.js`. The fee schedule is the shared
-`psffpp-payments/lib/pool-registry` implementation, re-exported by
+`psffpp-payments` implementation, re-exported by
 `src/use-cases/required-sats.js` (the re-export contains no arithmetic).
 Periodic retries: `src/controllers/timer-controllers.js` (`pinCids`). See [periodic-pin-retry.md](./periodic-pin-retry.md) for a dedicated overview of the retry loop.
 
