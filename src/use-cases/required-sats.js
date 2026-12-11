@@ -1,44 +1,33 @@
 /*
-  PS010 §3.2 price plus the pin-service's validator-side network bound.
+  PS010 §3.3 normative definition, re-exported.
 
-  PS010 §3.2 defines the price (metered charge vs the 100 KB floor), and that
-  normative definition lives in the shared psffpp-payments library:
-
-    sharedRequiredSats({ fileSizeBytes, satsPerMb }) =
-        max( ceil( fileSizeBytes / 1e6 * satsPerMb ),  // metered charge
-             ceil( satsPerMb / 10 ) )                  // 100 KB minimum
-
-  This module wraps it explicitly:
+  PS010 §3.3 (amended 2026-12-11, specifications PR #12) makes the 546-sat BCH
+  dust bound normative INSIDE the shared requiredSats():
 
     requiredSats({ fileSizeBytes, satsPerMb }) =
-        max( sharedRequiredSats({ fileSizeBytes, satsPerMb }), 546 )
+        max( ceil( fileSizeBytes / 1e6 * satsPerMb ),  // metered charge
+             ceil( satsPerMb / 10 ),                   // 100 KB minimum
+             546 )                                     // BCH dust bound
 
-  The 546-sat bound is a NETWORK guard, not a pricing rule: an output below
-  the BCH dust limit cannot be relayed, so requiring less would quote an
-  unpayable amount. It is an implementation choice, NOT part of §3.2, and
-  needs a PS010 amendment to become normative (see the peer PR's
-  docs/required-sats.md).
+  That definition lives in the shared psffpp-payments library and only there.
+  This module re-exports it so the pin-service has exactly one source of truth:
+  it re-derives no floor from fileSizeBytes and adds no bound of its own.
 
-  MIN_CHARGE_BYTES is forwarded from the shared library. DUST_SATS is defined
-  here because the dust bound belongs to this validator, not to the shared
-  price formula.
+  DUST_SATS is re-exported as the Number 546 (coerced from the shared 546n
+  BigInt) because callers in this repo, e.g. minimumAcceptedSats() in
+  bch-payment.js, mix it into Number arithmetic (Math.floor/Math.max).
+  requiredSats() itself already returns a Number for any amount within
+  Number.MAX_SAFE_INTEGER via the library's normalizeResult().
 */
 
-import { requiredSats as sharedRequiredSats } from 'psffpp-payments/lib/pool-registry/index.js'
+import { requiredSats, DUST_SATS as SHARED_DUST_SATS } from 'psffpp-payments'
 
-export { MIN_CHARGE_BYTES } from 'psffpp-payments/lib/pool-registry/index.js'
+export { requiredSats, MIN_CHARGE_BYTES } from 'psffpp-payments'
 
-// BCH standard dust limit. An output below this value is uneconomical to
-// spend and relaying nodes refuse to broadcast it ("dust" rejection).
-const DUST_SATS = 546
+// Number view of the normative BCH dust bound, so downstream Number math stays
+// valid. The value is not defined here: it comes from the shared library.
+const DUST_SATS = Number(SHARED_DUST_SATS)
 
-function requiredSats ({ fileSizeBytes, satsPerMb } = {}) {
-  return Math.max(
-    sharedRequiredSats({ fileSizeBytes, satsPerMb }),
-    DUST_SATS
-  )
-}
-
-export { requiredSats, DUST_SATS }
+export { DUST_SATS }
 
 export default requiredSats

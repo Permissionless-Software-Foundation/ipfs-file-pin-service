@@ -339,7 +339,7 @@ old claims stay valid after a rotation.
 
 The registry lives in this repo (the pin-service), the announcement tooling lives
 in [`psffpp-payments`](https://github.com/Permissionless-Software-Foundation/psffpp-payments).
-Decode is shared: this service imports `psffpp-payments/lib/pool-registry`.
+Decode is shared: this service imports the `psffpp-payments` package entry point.
 
 ### 4.1 What you need before you start
 
