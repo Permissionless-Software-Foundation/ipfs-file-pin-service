@@ -20,6 +20,14 @@ dated by guesswork; if a date can not be read from git, the entry says
 
 ## Unreleased
 
+### Changed -- MongoDB image pinned to 8.0.40, kernel 6.19-7.0.13 startup check documented
+
+**What changed:** `production/docker/docker-compose.yml` names `mongo:8.0.40` instead of the floating `mongo:8.0`, and `production/docker/README.md` gained a MongoDB section explaining the `id 12257600` "Linux kernel versions 6.19.0 through 7.0.13" startup failure.
+
+**Why:** MongoDB releases 8.0.21+ refuse to start when they read a blocked kernel version ([SERVER-121912](https://jira.mongodb.org/browse/SERVER-121912)). Ubuntu keeps the release string at `X.Y.0`, so every 7.0 kernel reports `7.0.0` and looks blocked; 8.0.37+ read the real upstream version from `/proc/version_signature` instead (SERVER-131779). With a floating tag, a host that already holds `mongo:8.0` from before 8.0.37 never re-pulls it on `docker-compose up -d`, so the container fails with `restart: always` and the operator sees only a restart loop. Pinning makes the version visible in review, and the README turns the error message into a two-command fix plus the `GLIBC_TUNABLES=glibc.pthread.rseq=1` fallback for hosts whose kernel really is unfixed.
+
+**Operator impact:** `config` -- none required if your MongoDB container is already running. If it is crash-looping with that message, `docker-compose pull mongo-file-service && docker-compose up -d --force-recreate mongo-file-service`. The check runs before `mongod` opens the data directory, so the failed starts did not touch your database. No code, API, or schema change.
+
 ### Added -- `getPinByClaim` RPC + C1 claim-txid unique index (migration-only)
 
 **What changed:** a `getPinByClaim` JSON-RPC case resolves a pin from its BCH

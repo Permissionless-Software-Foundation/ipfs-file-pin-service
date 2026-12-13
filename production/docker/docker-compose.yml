@@ -2,7 +2,11 @@
 
 services:
   mongo-file-service:
-    image: mongo:8.0
+    # Pinned, not the floating 'mongo:8.0' tag. Releases before 8.0.37 refuse
+    # to start on Linux kernel 6.19 - 7.0.13 (SERVER-121912), and an image
+    # already on the host is never re-pulled by 'docker-compose up -d'.
+    # See the MongoDB section of README.md before changing this tag.
+    image: mongo:8.0.40
     container_name: mongo-file-service
     ports:
       - '5556:27017' # <host port>:<container port>
