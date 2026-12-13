@@ -67,6 +67,12 @@ copy** of the production dump, review the groups, then run `--apply` against
 production. Deletions are not reversible; re-running the script is idempotent
 (it will simply find no duplicate groups and an existing index).
 
+**On a brand-new node** (fresh database, no imported records yet) the
+`--apply` run is the index-creation step: it finds no duplicate groups, deletes
+nothing, and builds `proofOfBurnTxid_unique_ci`. Run the dry run first all the
+same -- if old records are imported later, the dry run is what shows the
+`WARNING` / `pinnedDeletes` groups before any delete happens.
+
 ## Safety guards
 
 - `SVC_ENV` must be set explicitly. Unset silently means the development
