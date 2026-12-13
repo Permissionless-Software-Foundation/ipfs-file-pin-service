@@ -87,11 +87,23 @@ Useful optional settings (full list in the README):
 ```bash
 cd production/docker
 # edit start-production.sh: MNEMONIC, PAYOUT_ADDRESS, SATS_PER_MB, DBURL, ...
+docker compose pull mongo-file-service
 docker compose up -d
 ```
 
 Two containers come up: `mongo-file-service` (host ports `5556` -> `27017`) and
 `file-service` (`5031` REST, `4001` TCP, `4003` WS, `4005` WebRTC).
+
+If `mongo-file-service` restarts forever, check `docker compose logs
+mongo-file-service` before assuming a bad host. A fatal `id 12257600` line
+about "Linux kernel versions 6.19.0 through 7.0.13" is the MongoDB rseq check
+([SERVER-121912](https://jira.mongodb.org/browse/SERVER-121912)); on Ubuntu the
+usual cause is a stale image rather than an unsupported kernel, and the
+`docker compose pull` above is the whole fix. See the MongoDB section of
+[`production/docker/README.md`](../production/docker/README.md#mongodb) for the
+`/proc/version_signature` check and the fallback for a genuinely unfixed
+kernel. `restart: always` turns this failure into silence, so the logs are the
+only place it shows up.
 
 `start-production.sh` ships with `PAYOUT_ADDRESS` and `SATS_PER_MB` commented
 out, and it is mounted into the container -- edit it on the host, then recreate
