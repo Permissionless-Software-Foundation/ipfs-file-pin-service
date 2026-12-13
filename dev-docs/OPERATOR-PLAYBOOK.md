@@ -97,13 +97,17 @@ Two containers come up: `mongo-file-service` (host ports `5556` -> `27017`) and
 If `mongo-file-service` restarts forever, check `docker compose logs
 mongo-file-service` before assuming a bad host. A fatal `id 12257600` line
 about "Linux kernel versions 6.19.0 through 7.0.13" is the MongoDB rseq check
-([SERVER-121912](https://jira.mongodb.org/browse/SERVER-121912)); on Ubuntu the
-usual cause is a stale image rather than an unsupported kernel, and the
-`docker compose pull` above is the whole fix. See the MongoDB section of
+([SERVER-121912](https://jira.mongodb.org/browse/SERVER-121912)). On Ubuntu the
+usual cause is a stale image and the `docker compose pull` above is the whole
+fix. Read `uname -r`: if it carries a real patch level in 7.0.0-7.0.13 (Pop!_OS,
+Debian, upstream kernels do), `mongod` is right and the kernel needs updating to
+7.0.14+/7.1; if it is pinned at `X.Y.0` with no parseable
+`/proc/version_signature`, the kernel is being misjudged and
+`GLIBC_TUNABLES: glibc.pthread.rseq=1` on the mongo service is the fix (TCMalloc
+drops to per-thread caches). See the MongoDB section of
 [`production/docker/README.md`](../production/docker/README.md#mongodb) for the
-`/proc/version_signature` check and the fallback for a genuinely unfixed
-kernel. `restart: always` turns this failure into silence, so the logs are the
-only place it shows up.
+three cases. `restart: always` turns this failure into silence, so the
+logs are the only place it shows up.
 
 `start-production.sh` ships with `PAYOUT_ADDRESS` and `SATS_PER_MB` commented
 out, and it is mounted into the container -- edit it on the host, then recreate
