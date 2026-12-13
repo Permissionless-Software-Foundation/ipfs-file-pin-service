@@ -201,6 +201,14 @@ SVC_ENV=prod DBURL='...' \
 Flags: `--apply`, `--confirm-prod`, `--dburi <uri>`, `--collection <name>`,
 `--help`.
 
+**On a brand-new node with an empty database** there are no duplicates to
+delete: `--apply` here simply creates the `proofOfBurnTxid_unique_ci` index
+(the script reports `No duplicate payment txids found`, deletes nothing, and
+then builds the index). That one `--apply` run is the whole obligation -- skip
+nothing else. But do not skip the dry run first anyway: if records are ever
+imported later, the dry run is what surfaces `WARNING` / `pinnedDeletes`
+groups before anything is deleted.
+
 ### 2.5 Verify the index and the deletes
 
 ```js
@@ -750,6 +758,8 @@ consumer route to it.
 
 - [ ] `mongodump` taken and verified
 - [ ] Dry run: `SVC_ENV=prod DBURL=... node scripts/dedupe-proof-of-burn.js`
+      (on a brand-new empty DB the dry run reports `No duplicate payment
+      txids found` -- normal; proceed)
 - [ ] Reviewed `WARNING` / `pinnedDeletes` groups
 - [ ] `--apply --confirm-prod`
 - [ ] `db.pins.getIndexes()` shows `proofOfBurnTxid_unique_ci`; no duplicate
