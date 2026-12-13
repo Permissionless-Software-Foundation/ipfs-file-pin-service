@@ -25,27 +25,68 @@ With `restart: always`, this becomes an endless restart loop and the application
 
 The check happens before `mongod` reads its configuration or opens the data directory, so a failing start does not touch your data. It is not a data-corruption event.
 
-Two separate things cause it:
+The check runs only when TCMalloc's per-CPU caches are active, and it decides
+whether the kernel is safe using this rule ([`src/mongo/db/startup_check_rseq.cpp`](https://github.com/mongodb/mongo/blob/r8.0.40/src/mongo/db/startup_check_rseq.cpp), verified identical in 8.0.37, 8.0.40, 8.3.18 and 9.0.8):
 
-1. **A stale image.** Ubuntu keeps the kernel release string at `X.Y.0`, so every 7.0 kernel reports `uname -r` as `7.0.0-...` and looks like it is inside the blocked range regardless of what it contains. MongoDB 8.0.37 and later (tracked as SERVER-131779) read the real upstream version from the last field of `/proc/version_signature` instead. `mongo:8.0` has been 8.0.40 since late 2026, so simply pulling a fresh image fixes it on Ubuntu 26.04 / Pop!_OS 26.04:
+- `uname -r` does not start with `7.0` -> use it as-is.
+- `uname -r` starts with `7.0` **and** `uname -v` contains `Ubuntu` -> read
+  `/proc/version_signature` (format `Ubuntu {KERNEL} {UPSTREAM}`) and use the
+  upstream field.
+- anything else -> use `uname -r` literally, so `7.0.0-44-generic` reads as
+  `7.0.0` and lands inside the blocked range.
 
-   ```bash
-   docker-compose pull mongo-file-service
-   docker-compose up -d --force-recreate mongo-file-service
-   ```
+Start with these three commands, because the fix differs by case:
 
-   Check what you are actually running with `docker image inspect mongo:8.0 --format '{{index .Config.Labels "version"}}'` or `docker run --rm mongo:8.0 mongod --version`.
+```bash
+uname -r
+uname -v
+cat /proc/version_signature 2>/dev/null || echo "no version_signature"
+```
 
-2. **A genuinely unfixed kernel.** Confirm with `cat /proc/version_signature`. If the last field is 7.0.14 or later (or the kernel is 7.1+), the kernel is fixed and option 1 is all you need. Otherwise update the host kernel. If you cannot, the image can be told to leave rseq to glibc, which makes TCMalloc fall back to per-thread caches and passes the check on any kernel:
+**Case 1 -- Ubuntu kernel, stale image (the common one).** Ubuntu keeps the
+release string at `X.Y.0`, so every 7.0 kernel reports `7.0.0-...`; 8.0.37 and
+later read the real upstream version from `/proc/version_signature` instead
+(SERVER-131779). If your `uname -v` contains `Ubuntu` and the last field above is
+7.0.14 or later, your kernel is fine and the only problem is that
+`docker-compose up -d` never re-pulls a tag the host already has:
 
-   ```yaml
-   services:
-     mongo-file-service:
-       environment:
-         GLIBC_TUNABLES: glibc.pthread.rseq=1
-   ```
+```bash
+docker-compose pull mongo-file-service
+docker-compose up -d --force-recreate mongo-file-service
+```
 
-   This turns off TCMalloc's per-CPU caches (`db.serverStatus().tcmalloc.usingPerCPUCaches` goes from `true` to `false`), so treat it as a workaround and measure before using it in production. Fix the kernel if you can — MongoDB marks the affected kernel range as unsafe, not just unlucky.
+**Case 2 -- a 7.0 kernel that is not recognised as Ubuntu (Pop!_OS, a hand-built
+kernel, some Debian derivatives).** `uname -v` will not contain the word
+`Ubuntu`, so no MongoDB release can read the real upstream version: 8.0.40,
+8.3.x and 9.0.x all misjudge it. There is no image tag to move to. Tell the
+image to leave rseq to glibc instead -- TCMalloc then falls back to per-thread
+caches and the check no longer applies:
+
+```yaml
+services:
+  mongo-file-service:
+    environment:
+      GLIBC_TUNABLES: glibc.pthread.rseq=1
+```
+
+```bash
+docker-compose up -d --force-recreate mongo-file-service
+docker-compose exec mongo-file-service \
+  mongosh --quiet --eval 'db.serverStatus().tcmalloc.usingPerCPUCaches'
+```
+
+Expect `mongod startup complete` in the logs and `false` from `mongosh`. You
+give up TCMalloc's per-CPU caches -- the allocator behaves as it did before
+kernel 6.19 existed -- which is the safe direction for this service, but it is
+a workaround, not a repair: if `uname -r` reports a kernel whose *real* upstream
+version is in 6.19.0-7.0.13, update the kernel.
+
+**Case 3 -- genuinely unfixed kernel.** Ubuntu 7.0 with a
+`/proc/version_signature` upstream field of 7.0.13 or lower (or 7.1+ with the
+rseq bug). Update the host kernel. `GLIBC_TUNABLES=glibc.pthread.rseq=1` will
+start MongoDB here too, but MongoDB classifies that kernel range as unsafe
+rather than merely unlucky, so fix the kernel and use the variable only to get
+a node back up in the meantime.
 
 ## IPFS
 
