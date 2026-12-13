@@ -20,6 +20,35 @@ dated by guesswork; if a date can not be read from git, the entry says
 
 ## Unreleased
 
+### Changed -- production database is `ipfs-file-pin-service-prod` (migration)
+
+**What changed:** the production database name in `config/env/production.js` and in
+`production/docker/start-production.sh` is now `ipfs-file-pin-service-prod`. The README
+Database table and the operator playbook name the same database, and the divergence between
+the two files is gone.
+
+**Why:** the config default said `ipfs-file-pin-prod` while the shipped
+`start-production.sh` exported `ipfs-service-prod`, so a production run without `DBURL`
+created a second, empty database next to the real one instead of failing loudly. Both names
+are wrong for this service: `ipfs-service-prod` is inherited from `ipfs-service-provider`,
+the repository this one is forked from, and sharing it means two different services pointing
+at one database.
+
+**Operator impact:** `migration`. If your node already runs with the old name, its data is
+in that database and this release will look empty until it is moved. Dump, restore under the
+new name, then start the service:
+
+```bash
+docker exec mongo-file-service mongodump --db ipfs-service-prod --archive --gzip > prod-db.gz
+docker exec -i mongo-file-service mongorestore --archive --gzip \
+  --nsFrom='ipfs-service-prod.*' --nsTo='ipfs-file-pin-service-prod.*' < prod-db.gz
+```
+
+Substitute `ipfs-file-pin-prod` for `ipfs-service-prod` if your host ran the config default
+instead of the shipped script. Compare `db.getSiblingDB('<name>').pins.countDocuments()`
+before and after, and keep the archive until the node has served a pin. No code or schema
+change.
+
 ### Changed -- MongoDB image pinned to 8.0.40, kernel 6.19-7.0.13 startup check documented
 
 **What changed:** `production/docker/docker-compose.yml` names `mongo:8.0.40` instead of the floating `mongo:8.0`, and `production/docker/README.md` gained a MongoDB section explaining the `id 12257600` "Linux kernel versions 6.19.0 through 7.0.13" startup failure.

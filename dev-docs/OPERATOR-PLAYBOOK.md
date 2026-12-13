@@ -118,12 +118,15 @@ docker compose up -d --force-recreate file-service
 docker compose logs -f file-service
 ```
 
-Database URL: the production database name is `ipfs-service-prod`, and the
-shipped `start-production.sh` exports exactly that
-(`DBURL=mongodb://172.17.0.1:5556/ipfs-service-prod`). `config/env/production.js`
-now agrees, so the two can no longer diverge. Port `5556` is the compose port;
-set `DBURL` in `start-production.sh` if your MongoDB lives elsewhere. (The
-README's Database table matches.)
+Database URL: the production database name is `ipfs-file-pin-service-prod`, and
+the shipped `start-production.sh` exports exactly that
+(`DBURL=mongodb://172.17.0.1:5556/ipfs-file-pin-service-prod`).
+`config/env/production.js` agrees, so the two can no longer diverge. Do not
+reuse `ipfs-service-prod`: that name comes from `ipfs-service-provider`, which
+this repository is forked from, and sharing it means two different services
+writing one database. Port `5556` is the compose port; set `DBURL` in
+`start-production.sh` if your MongoDB lives elsewhere. (The README's Database
+table matches.)
 
 ### 1.5 Verify the node answers
 
@@ -166,7 +169,7 @@ must be set explicitly, and in production the connection string must be
 explicit too.
 
 ```bash
-SVC_ENV=prod DBURL='mongodb://user:pass@host:27017/ipfs-service-prod' \
+SVC_ENV=prod DBURL='mongodb://user:pass@host:27017/ipfs-file-pin-service-prod' \
   node scripts/dedupe-proof-of-burn.js
 ```
 
