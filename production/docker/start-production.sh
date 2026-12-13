@@ -42,7 +42,10 @@ export COORD_NAME=ipfs-file-pin-service
 
 
 # Production database connection string.
-export DBURL=mongodb://172.17.0.1:5556/ipfs-service-prod
+# This service is forked from ipfs-service-provider, whose default DB name is
+# 'ipfs-service-prod'. Keep this distinct: config/env/production.js and the
+# playbook both name ipfs-file-pin-service-prod.
+export DBURL=mongodb://172.17.0.1:5556/ipfs-file-pin-service-prod
 
 # Configure REST API port
 export PORT=5031

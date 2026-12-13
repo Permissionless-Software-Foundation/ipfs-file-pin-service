@@ -182,7 +182,7 @@ the local pin. With no key configured, no HTTP request is made.
 |---------------|----------------------------------------------------|
 | Development   | `mongodb://localhost:27017/ipfs-file-pin-dev`      |
 | Test          | `mongodb://localhost:27017/ipfs-file-pin-test`     |
-| Production    | `mongodb://172.17.0.1:5556/ipfs-file-pin-prod` (or override with `DBURL`) |
+| Production    | `mongodb://172.17.0.1:5556/ipfs-file-pin-service-prod` (or override with `DBURL`) |
 
 ## REST API Endpoints
 
