@@ -61,6 +61,10 @@ class IpfsUseCaseMock {
     return true
   }
 
+  async hasBlock () {
+    return { has: false }
+  }
+
   async downloadFile() {
     return true
   }

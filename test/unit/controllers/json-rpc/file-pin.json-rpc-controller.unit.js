@@ -142,6 +142,20 @@ describe('#FilePinRPC', () => {
       const result = await uut.filePinRouter(rpcData)
       assert.isTrue(result)
     })
+    it('should route the call to the hasBlock endpoint', async () => {
+      const rpcData = {
+        payload: {
+          params: {
+            endpoint: 'hasBlock',
+            cid: 'bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44',
+            nonce: '9f2c4a1e5b7d'
+          }
+        }
+      }
+      sandbox.stub(uut, 'hasBlock').resolves(true)
+      const result = await uut.filePinRouter(rpcData)
+      assert.isTrue(result)
+    })
     it('should handle error', async () => {
       const rpcData = {
         payload: {
@@ -814,6 +828,121 @@ describe('#FilePinRPC', () => {
       assert.equal(result.status, 422)
       assert.equal(result.message, 'bad txid')
       assert.equal(result.endpoint, 'getPinByClaim')
+    })
+  })
+
+  describe('#hasBlock', () => {
+    const CID = 'bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44'
+    const NONCE = '9f2c4a1e5b7d'
+
+    it('should return the possession proof envelope', async () => {
+      const rpcData = {
+        payload: {
+          params: { endpoint: 'hasBlock', cid: CID, nonce: NONCE }
+        }
+      }
+      const proof = 'a'.repeat(64)
+      const hasBlockStub = sandbox
+        .stub(uut.useCases.ipfs, 'hasBlock')
+        .resolves({ has: true, blockCount: 2, proof })
+
+      const result = await uut.hasBlock(rpcData)
+
+      // The response shape is exactly what the scorer consumes: no message, no
+      // block bytes.
+      assert.deepEqual(result, {
+        has: true,
+        blockCount: 2,
+        proof,
+        endpoint: 'hasBlock',
+        success: true,
+        status: 200
+      })
+      assert.isTrue(hasBlockStub.calledOnceWith({ cid: CID, nonce: NONCE }))
+    })
+
+    it('should return has:false without a proof for a CID the node does not hold', async () => {
+      const rpcData = {
+        payload: {
+          params: { endpoint: 'hasBlock', cid: CID, nonce: NONCE }
+        }
+      }
+      sandbox.stub(uut.useCases.ipfs, 'hasBlock').resolves({ has: false })
+
+      const result = await uut.hasBlock(rpcData)
+
+      assert.deepEqual(result, {
+        has: false,
+        endpoint: 'hasBlock',
+        success: true,
+        status: 200
+      })
+      assert.notProperty(result, 'proof')
+      assert.notProperty(result, 'blockCount')
+    })
+
+    it('should return 422 when cid is missing', async () => {
+      const rpcData = {
+        payload: {
+          params: { endpoint: 'hasBlock', nonce: NONCE }
+        }
+      }
+
+      const result = await uut.hasBlock(rpcData)
+
+      assert.equal(result.success, false)
+      assert.equal(result.status, 422)
+      assert.equal(result.message, 'cid is required.')
+      assert.equal(result.endpoint, 'hasBlock')
+    })
+
+    it('should return 422 when nonce is missing', async () => {
+      const rpcData = {
+        payload: {
+          params: { endpoint: 'hasBlock', cid: CID }
+        }
+      }
+
+      const result = await uut.hasBlock(rpcData)
+
+      assert.equal(result.success, false)
+      assert.equal(result.status, 422)
+      assert.equal(result.message, 'nonce is required.')
+      assert.equal(result.endpoint, 'hasBlock')
+    })
+
+    it('should propagate a 422 from the use case (e.g. an over-long nonce)', async () => {
+      const rpcData = {
+        payload: {
+          params: { endpoint: 'hasBlock', cid: CID, nonce: NONCE }
+        }
+      }
+      const err = new Error('nonce must be at most 256 characters. Received 257.')
+      err.status = 422
+      sandbox.stub(uut.useCases.ipfs, 'hasBlock').rejects(err)
+
+      const result = await uut.hasBlock(rpcData)
+
+      assert.equal(result.success, false)
+      assert.equal(result.status, 422)
+      assert.equal(result.message, err.message)
+      assert.equal(result.endpoint, 'hasBlock')
+    })
+
+    it('should default to 422 when the error carries no status', async () => {
+      const rpcData = {
+        payload: {
+          params: { endpoint: 'hasBlock', cid: CID, nonce: NONCE }
+        }
+      }
+      sandbox.stub(uut.useCases.ipfs, 'hasBlock').throws(new Error('hasBlock error'))
+
+      const result = await uut.hasBlock(rpcData)
+
+      assert.equal(result.success, false)
+      assert.equal(result.status, 422)
+      assert.equal(result.message, 'hasBlock error')
+      assert.equal(result.endpoint, 'hasBlock')
     })
   })
 })

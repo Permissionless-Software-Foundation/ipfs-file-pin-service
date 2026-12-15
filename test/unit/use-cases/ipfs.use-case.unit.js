@@ -6,6 +6,9 @@
 import { assert } from 'chai'
 import sinon from 'sinon'
 import cloneDeep from 'lodash.clonedeep'
+import { createHash } from 'crypto'
+import * as dagPb from '@ipld/dag-pb'
+import { CID } from 'multiformats'
 
 // Local libraries
 import IpfsUseCases, { TXID_COLLATION } from '../../../src/use-cases/ipfs.js'
@@ -1485,6 +1488,182 @@ describe('#ipfs-use-case', () => {
       } catch (err) {
         assert.equal(err.message, 'boom')
         assert.notProperty(err, 'status')
+      }
+    })
+  })
+
+  describe('#hasBlock', () => {
+    const ROOT_CID = 'bafybeied3zdwdiro7fqytyha2yfband4lwcrtozmf6shynylt3kexh26dq'
+    const RAW_CID_1 = 'bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44'
+    const RAW_CID_2 = 'bafkreigpum2rybhf6c242fo6r6s4wezdo7i2r4fq6mm3yrmahaa3dwp6p4'
+    const NONCE = '9f2c4a1e5b7d3c20'
+
+    // The proof is defined as sha256(nonce || block_1 || ... || block_N), with
+    // the nonce hashed as its UTF-8 bytes.
+    const sha256Hex = (nonce, blocks) => {
+      const hash = createHash('sha256')
+      hash.update(Buffer.from(nonce))
+      for (const block of blocks) hash.update(Buffer.from(block))
+      return hash.digest('hex')
+    }
+
+    // Stub the helia blockstore with an explicit CID -> block bytes map.
+    const stubBlockstore = (blocksByCid) => {
+      return sandbox
+        .stub(uut.adapters.ipfs.ipfs.blockstore, 'get')
+        .callsFake(async (cid) => {
+          const block = blocksByCid[cid.toString()]
+          if (!block) throw new Error(`block not found: ${cid}`)
+          return block
+        })
+    }
+
+    it('should prove possession of a pinned single-block file', async () => {
+      const block = Uint8Array.from([0xde, 0xad, 0xbe, 0xef])
+      const getStub = stubBlockstore({ [RAW_CID_1]: block })
+
+      const result = await uut.hasBlock({ cid: RAW_CID_1, nonce: NONCE })
+
+      assert.equal(result.has, true)
+      assert.equal(result.blockCount, 1)
+      assert.equal(result.proof, sha256Hex(NONCE, [block]))
+      assert.match(result.proof, /^[0-9a-f]{64}$/)
+
+      // The read must be offline: a network fetch would prove nothing about
+      // local possession.
+      assert.isTrue(getStub.calledOnce)
+      assert.deepEqual(getStub.firstCall.args[1], { offline: true })
+
+      // Only the hash leaves the node - never the raw bytes.
+      assert.deepEqual(Object.keys(result).sort(), ['blockCount', 'has', 'proof'])
+      assert.notInclude(result.proof, Buffer.from(block).toString('hex'))
+    })
+
+    it('should hash a multi-block DAG root first, depth-first', async () => {
+      const leaf1 = Uint8Array.from([0x01, 0x02, 0x03])
+      const leaf2 = Uint8Array.from([0x04, 0x05, 0x06])
+      const root = dagPb.encode({
+        Data: new Uint8Array([0x08, 0x02]), // UnixFS 'File'
+        Links: [
+          { Hash: CID.parse(RAW_CID_1), Tsize: leaf1.length },
+          { Hash: CID.parse(RAW_CID_2), Tsize: leaf2.length }
+        ]
+      })
+      stubBlockstore({
+        [ROOT_CID]: root,
+        [RAW_CID_1]: leaf1,
+        [RAW_CID_2]: leaf2
+      })
+
+      const result = await uut.hasBlock({ cid: ROOT_CID, nonce: NONCE })
+
+      assert.equal(result.has, true)
+      assert.equal(result.blockCount, 3)
+      // Root block, then the leaves in DAG link order.
+      assert.equal(result.proof, sha256Hex(NONCE, [root, leaf1, leaf2]))
+      assert.notInclude(result.proof, Buffer.from(root).toString('hex'))
+      assert.notInclude(result.proof, Buffer.from(leaf1).toString('hex'))
+    })
+
+    it('should return has:false (and no proof) for a CID that is not pinned locally', async () => {
+      stubBlockstore({})
+
+      const result = await uut.hasBlock({ cid: RAW_CID_1, nonce: NONCE })
+
+      assert.deepEqual(result, { has: false })
+      assert.notProperty(result, 'proof')
+      assert.notProperty(result, 'blockCount')
+    })
+
+    it('should return has:false when a DAG block is missing (partial file)', async () => {
+      const leaf1 = Uint8Array.from([0x01, 0x02, 0x03])
+      const root = dagPb.encode({
+        Data: new Uint8Array([0x08, 0x02]),
+        Links: [
+          { Hash: CID.parse(RAW_CID_1), Tsize: leaf1.length },
+          { Hash: CID.parse(RAW_CID_2), Tsize: 3 }
+        ]
+      })
+      // Only the root and the first leaf are stored.
+      stubBlockstore({ [ROOT_CID]: root, [RAW_CID_1]: leaf1 })
+
+      const result = await uut.hasBlock({ cid: ROOT_CID, nonce: NONCE })
+
+      assert.deepEqual(result, { has: false })
+    })
+
+    it('should degrade to has:false when the blockstore throws', async () => {
+      sandbox
+        .stub(uut.adapters.ipfs.ipfs.blockstore, 'get')
+        .rejects(new Error('blockstore unavailable'))
+
+      const result = await uut.hasBlock({ cid: RAW_CID_1, nonce: NONCE })
+
+      assert.deepEqual(result, { has: false })
+    })
+
+    it('should reject with 422 when cid is missing', async () => {
+      try {
+        await uut.hasBlock({ nonce: NONCE })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 422)
+        assert.equal(err.message, 'cid is required.')
+      }
+    })
+
+    it('should reject with 422 when nonce is missing', async () => {
+      try {
+        await uut.hasBlock({ cid: RAW_CID_1 })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 422)
+        assert.equal(err.message, 'nonce is required.')
+      }
+    })
+
+    it('should reject with 422 when the nonce is longer than 256 characters', async () => {
+      const getStub = stubBlockstore({ [RAW_CID_1]: Uint8Array.from([0x01]) })
+
+      try {
+        await uut.hasBlock({ cid: RAW_CID_1, nonce: 'a'.repeat(257) })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 422)
+        assert.include(err.message, 'at most 256 characters')
+        assert.isTrue(getStub.notCalled)
+      }
+    })
+
+    it('should reject with 422 when cid is not a valid CID', async () => {
+      try {
+        await uut.hasBlock({ cid: 'not-a-cid', nonce: NONCE })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 422)
+        assert.include(err.message, 'not a valid CID')
+      }
+    })
+
+    it('should reject with 422 when the DAG exceeds the block cap', async () => {
+      // A self-referential dag-pb node makes the walk run until the cap stops it.
+      const loop = dagPb.encode({
+        Data: new Uint8Array([0x08, 0x02]),
+        Links: [{ Hash: CID.parse(ROOT_CID), Tsize: 1 }]
+      })
+      stubBlockstore({ [ROOT_CID]: loop })
+
+      try {
+        await uut.hasBlock({ cid: ROOT_CID, nonce: NONCE })
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.equal(err.status, 422)
+        assert.include(err.message, 'more than')
       }
     })
   })
