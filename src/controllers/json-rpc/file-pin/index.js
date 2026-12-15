@@ -36,6 +36,7 @@ class FilePinRPC {
     this.getPinStatus = this.getPinStatus.bind(this)
     this.getPinByPayment = this.getPinByPayment.bind(this)
     this.getPinByClaim = this.getPinByClaim.bind(this)
+    this.hasBlock = this.hasBlock.bind(this)
   }
 
   // This is the top-level router for this library.
@@ -68,6 +69,8 @@ class FilePinRPC {
           return await this.getPinByPayment(rpcData)
         case 'getPinByClaim':
           return await this.getPinByClaim(rpcData)
+        case 'hasBlock':
+          return await this.hasBlock(rpcData)
       }
     } catch (err) {
       console.error('Error in FilePinRPC/rpcRouter(): ', err)
@@ -403,6 +406,63 @@ class FilePinRPC {
         status: err.status || 422,
         message: err.message,
         endpoint: 'getPinByClaim'
+      }
+    }
+  }
+
+  /**
+   * @api {JSON} /hasBlock Possession proof for a CID
+   * @apiPermission public
+   * @apiName HasBlock
+   * @apiGroup JSON File Pin
+   *
+   * @apiExample Example usage:
+   * {"jsonrpc":"2.0","id":"123","method":"file-pin","params":{ "endpoint": "hasBlock", "cid": "bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44", "nonce": "9f2c4a1e5b7d" }}
+   *
+   * @apiParam {String} cid       (required)
+   * @apiParam {String} nonce     (required) Fresh caller-chosen challenge, max 256 characters.
+   * @apiParam {string} endpoint      (required)
+   *
+   */
+  // T3 possession proof (docs/requirements-pin-integrity-scoring.md §3): the
+  // node returns sha256(nonce || its stored block bytes) for a CID it holds
+  // locally. The raw bytes are never returned. A CID this node does not store
+  // is an honest negative ({ success: true, has: false }), not an error.
+  async hasBlock (rpcData) {
+    try {
+      const { cid, nonce } = rpcData.payload.params
+
+      // Reject an obviously malformed challenge at the RPC boundary, before it
+      // reaches the helia layer. The use case repeats these checks so it stays
+      // safe to call directly.
+      if (typeof cid !== 'string' || !cid.trim()) {
+        const err = new Error('cid is required.')
+        err.status = 422
+        throw err
+      }
+
+      if (typeof nonce !== 'string' || !nonce) {
+        const err = new Error('nonce is required.')
+        err.status = 422
+        throw err
+      }
+
+      const result = await this.useCases.ipfs.hasBlock({ cid, nonce })
+
+      return {
+        ...result,
+        endpoint: 'hasBlock',
+        success: true,
+        status: 200
+      }
+    } catch (err) {
+      console.error('Error in hasBlock(): ', err)
+
+      return {
+        success: false,
+        status: err.status || 422,
+        message: err.message,
+        endpoint: 'hasBlock'
       }
     }
   }

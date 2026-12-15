@@ -23,6 +23,8 @@ import { CID } from 'multiformats'
 import RetryQueue from '@chris.troutner/retry-queue'
 import Stream, { Duplex } from 'stream'
 import fs from 'fs'
+import { createHash } from 'crypto'
+import * as dagPb from '@ipld/dag-pb'
 // Local libraries
 import PinEntity from '../entities/pin.js'
 import { derivePinStatus } from '../entities/pin-status.js'
@@ -41,6 +43,14 @@ const LIGHTHOUSE_DEFAULT_GATEWAY = 'https://gateway.lighthouse.storage/ipfs/'
 const LIGHTHOUSE_DEFAULT_VERIFY_ATTEMPTS = 3
 const LIGHTHOUSE_DEFAULT_VERIFY_DELAY_MS = 2000
 const LIGHTHOUSE_ADD_QUERY = 'cid-version=1&raw-leaves=true&pin=true'
+
+// hasBlock possession proof (docs/requirements-pin-integrity-scoring.md §3 T3).
+// A canary file is 1-2 blocks, so the cap never bites in practice; it exists so
+// a public RPC cannot be used to hash an arbitrarily large DAG.
+const HAS_BLOCK_MAX_BLOCKS = 1024
+// The nonce is hashed as UTF-8 bytes. Bounding its length bounds the work a
+// caller can request per block and keeps the challenge small on the wire.
+const HAS_BLOCK_MAX_NONCE_LENGTH = 256
 
 // Collation for payment-txid lookups. It must match the collation of the
 // case-insensitive unique index on `proofOfBurnTxid` created by
@@ -166,6 +176,8 @@ class IpfsUseCases {
     this.getPinStatus = this.getPinStatus.bind(this)
     this.getPinByPayment = this.getPinByPayment.bind(this)
     this.getPinByClaim = this.getPinByClaim.bind(this)
+    this.hasBlock = this.hasBlock.bind(this)
+    this._walkBlockBytes = this._walkBlockBytes.bind(this)
     this.downloadFile = this.downloadFile.bind(this)
     this.downloadCid = this.downloadCid.bind(this)
     this.getPinClaims = this.getPinClaims.bind(this)
@@ -1946,6 +1958,117 @@ class IpfsUseCases {
       console.error('Error in use-cases/ipfs.js/getPinByClaim(): ', err)
       throw err
     }
+  }
+
+  // This is called by the hasBlock JSON-RPC case (§3 T3 of
+  // docs/requirements-pin-integrity-scoring.md). It is a possession proof: the
+  // caller supplies a fresh nonce per probe and gets back
+  // sha256(nonce || block_1 || ... || block_N) over the block bytes this node
+  // has stored locally. Raw bytes never leave the node. Only a caller that
+  // knows the plaintext (the scorer's canary manifest) can verify the proof, and
+  // a fresh nonce defeats replaying a proof captured earlier.
+  //
+  // The read is strictly offline: blockstore.get() is called with
+  // { offline: true }, so a CID this node does not store returns has:false
+  // instead of silently fetching it from the network (which would prove
+  // nothing about local possession).
+  async hasBlock (inObj = {}) {
+    try {
+      const { cid, nonce } = inObj
+
+      if (typeof cid !== 'string' || !cid.trim()) {
+        const err = new Error('cid is required.')
+        err.status = 422
+        throw err
+      }
+
+      if (typeof nonce !== 'string' || !nonce) {
+        const err = new Error('nonce is required.')
+        err.status = 422
+        throw err
+      }
+
+      if (nonce.length > HAS_BLOCK_MAX_NONCE_LENGTH) {
+        const err = new Error(
+          `nonce must be at most ${HAS_BLOCK_MAX_NONCE_LENGTH} characters. Received ${nonce.length}.`
+        )
+        err.status = 422
+        throw err
+      }
+
+      let rootCid
+      try {
+        rootCid = CID.parse(cid)
+      } catch {
+        const err = new Error(`cid is not a valid CID: "${cid}"`)
+        err.status = 422
+        throw err
+      }
+
+      const helia = this.adapters.ipfs.ipfs
+
+      let blockBytes
+      try {
+        blockBytes = await this._walkBlockBytes(helia, rootCid)
+      } catch (err) {
+        // A request-level failure (e.g. the DAG is over the block cap) keeps its
+        // status and is reported as an error. Anything else is an offline miss:
+        // this node does not hold the file, which is a valid, honest negative
+        // for the caller - not an RPC error.
+        if (err.status) throw err
+
+        console.log(`hasBlock(): CID ${cid} is not available in the local blockstore: ${err.message}`)
+        return { has: false }
+      }
+
+      const hash = createHash('sha256')
+      hash.update(Buffer.from(nonce))
+      for (const bytes of blockBytes) hash.update(Buffer.from(bytes))
+
+      return {
+        has: true,
+        blockCount: blockBytes.length,
+        proof: hash.digest('hex')
+      }
+    } catch (err) {
+      console.error('Error in use-cases/ipfs.js/hasBlock(): ', err)
+      throw err
+    }
+  }
+
+  // Read the block bytes of a file DAG from the local blockstore, root first,
+  // depth-first in DAG link order - the same deterministic order as
+  // ipfs-unixfs-exporter, but at the block level so the proof covers exactly the
+  // bytes this node stores. Raw blocks (and any non dag-pb block) are leaves.
+  // Every read is offline; a missing block rejects. Iterative so a deep DAG
+  // cannot exhaust the call stack before the block cap stops it.
+  async _walkBlockBytes (helia, rootCid) {
+    const blocks = []
+    const stack = [rootCid]
+
+    while (stack.length > 0) {
+      if (blocks.length >= HAS_BLOCK_MAX_BLOCKS) {
+        const err = new Error(
+          `File has more than ${HAS_BLOCK_MAX_BLOCKS} blocks. A hasBlock proof is limited to that many.`
+        )
+        err.status = 422
+        throw err
+      }
+
+      const cid = stack.pop()
+      const bytes = await helia.blockstore.get(cid, { offline: true })
+      blocks.push(bytes)
+
+      if (cid.code !== dagPb.code) continue
+
+      // Push the links in reverse so they are popped in DAG order.
+      const { Links } = dagPb.decode(bytes)
+      for (let i = Links.length - 1; i >= 0; i--) {
+        stack.push(Links[i].Hash)
+      }
+    }
+
+    return blocks
   }
 
   // Format a pin record for the /ipfs/pin-by-payment/:txid document.
