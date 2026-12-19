@@ -368,9 +368,11 @@ Decode is shared: this service imports the `psffpp-payments` package entry point
 ### 4.1 What you need before you start
 
 - A BCH mainnet **controller** address whose key you (or your group's authority)
-  control. Today's authority tier is the interim single controller
-  (`POOL_REGISTRY_CONTROLLER`); the long-term council PS009 v2 check is not
-  implemented yet.
+  control. The interim single controller (`POOL_REGISTRY_CONTROLLER`) is still
+  the default authority tier; the PS009 v2 council auth rule and tier dispatch
+  (`POOL_REGISTRY_COUNCIL_ADDRESS` / `_REDEEM_SCRIPT` + `POOL_REGISTRY_AUTH_TIER`
+  = `interim` | `both` | `council`) are implemented in the pin-service but ship
+  disabled (tier `interim`) until the council cutover.
 - The pin-service node from section 1-2, healthy and synced.
 - The `psffpp-payments` repo (CLIs + the shared registry lib), on Node 20+.
 - Real BCH for the pool deployment and for the announcement transaction's
