@@ -215,7 +215,10 @@ class IpfsUseCases {
     // that case the claim must still fail closed rather than silently using the
     // static Phase-1 path.
     if (registry && typeof registry.enabled === 'boolean') return registry.enabled
-    return !!this.config.poolRegistryController
+    // Either the interim controller env OR the PS009 v2 council env pair can
+    // enable the registry (poolRegistryEnabled); a controller-only check would
+    // silently fall back to the static Phase-1 path on a council-only config.
+    return !!(this.config.poolRegistryEnabled || this.config.poolRegistryController)
   }
 
   // Resolve an immutable blockhash to a height through the wallet's block-header

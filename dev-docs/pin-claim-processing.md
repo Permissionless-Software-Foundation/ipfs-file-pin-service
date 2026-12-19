@@ -48,6 +48,9 @@ Entry points:
 | `POOL_REGISTRY_MAX_STALENESS_MS` | `poolRegistryMaxStalenessMs` | Validation fails closed (F10) when the last successful sync is older than this; default `3 x POOL_REGISTRY_SYNC_MS`. |
 | `POOL_REGISTRY_HISTORY_FROM` | `poolRegistryHistoryFrom` | Block-height floor when paging authority history; default `0`. |
 | `POOL_REGISTRY_SEED_ADDRESS` / `..._VALID_FROM` / `..._SATS_PER_MB` | `poolRegistrySeed` | Optional all-or-nothing bootstrap epoch. It is removed by the first successful on-chain sync and never validates claims afterwards. |
+| `POOL_REGISTRY_COUNCIL_ADDRESS` / `POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT` | `poolRegistryCouncilAddress` / `poolRegistryCouncilRedeemScript` | PS009 v2 council authority (all-or-nothing pair). Mainnet P2SH20 address + pinned lowercase-hex 2-of-3 multisig redeem script; the address payload must be the hash160 of the pinned script or the service refuses to start. Either this pair or `POOL_REGISTRY_CONTROLLER` enables the registry. |
+| `POOL_REGISTRY_AUTH_TIER` | `poolRegistryAuthTier` | `interim` (default, controller only) \| `both` (transition: either rule) \| `council` (council only). Any other value refuses to start. Start-pinned (docker env). |
+| `POOL_REGISTRY_AUTH_TIER_FILE` | `poolRegistryAuthTierFile` | Optional path whose trimmed content overrides `POOL_REGISTRY_AUTH_TIER` per auth decision (re-read at most once per second). This is the restartless rollback path: edit the file, no container recreate. |
 
 With the registry disabled, both `PAYOUT_ADDRESS` and `SATS_PER_MB` must be set
 for the service to accept claims or to serve a payment address. There is no

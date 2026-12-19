@@ -20,7 +20,12 @@
 /* eslint  no-unneeded-ternary:0 */
 
 // Local libraries
-import { normalizeAddress, normalizeMainnetAddress } from '../../src/use-cases/bch-payment.js'
+import bitcore from '@chris.troutner/bitcore-lib-cash'
+import {
+  decodeMainnetAddress,
+  normalizeAddress,
+  normalizeMainnetAddress
+} from '../../src/use-cases/bch-payment.js'
 
 // Hack to get __dirname back.
 // https://blog.logrocket.com/alternatives-dirname-node-js-es-modules/
@@ -148,7 +153,103 @@ function parsePoolRegistrySeed () {
   return { address, validFromHeight, satsPerMb }
 }
 
+// PS009 v2 council auth (Phase 1 of the council migration).
+//
+// POOL_REGISTRY_COUNCIL_ADDRESS is the council's mainnet P2SH20 address and
+// POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT is the pinned 2-of-3 redeem script. They
+// are an all-or-nothing pair: the address is only trusted because its 20-byte
+// payload is the HASH160 of the pinned redeem script. A mismatch, a non-mainnet
+// address, or a script that is not a 2-of-3 multisig redeem script refuses to
+// start (fail closed), so a typo can never silently enable an unusable council.
+//
+// This is the same shape as the controller gate above, with one addition: the
+// council's script-hash payload is NOT derived from anything at auth time (the
+// P2SH locking script is built once from this decode + this pinned script), so
+// address and script must be proven to agree here, at startup.
+function parsePoolRegistryCouncil () {
+  const address = process.env.POOL_REGISTRY_COUNCIL_ADDRESS
+  const redeemScriptRaw = process.env.POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT
+
+  const provided = [address, redeemScriptRaw]
+    .filter(value => value !== undefined && value !== null && value !== '')
+
+  if (provided.length === 0) return { address: null, redeemScript: null }
+
+  if (provided.length !== 2) {
+    throw new Error('POOL_REGISTRY_COUNCIL_ADDRESS and POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT must be set together (all-or-nothing): the council address is only trusted when its hash160 matches the pinned redeem script. Refusing to enable the pool registry.')
+  }
+
+  let decoded
+  try {
+    decoded = decodeMainnetAddress(address)
+  } catch (err) {
+    throw new Error(`POOL_REGISTRY_COUNCIL_ADDRESS must be a mainnet-only (bitcoincash:) P2SH address (${err.message}). Refusing to start with the pool registry enabled.`)
+  }
+
+  // The council is a P2SH20 address: script-hash type (1) with a 20-byte hash.
+  // A P2SH32 address (type 1, 32-byte hash) has the same type byte but a
+  // different payload length and is not the PS009 v2 P2SH multisig address.
+  if (decoded.type !== 1 || decoded.hash.length !== 40) {
+    throw new Error(`POOL_REGISTRY_COUNCIL_ADDRESS must be a mainnet P2SH20 (script-hash, 20-byte payload) address; got ${decoded.addressType} with a ${decoded.hash.length / 2}-byte hash. Refusing to enable the pool registry.`)
+  }
+
+  const redeemScript = String(redeemScriptRaw).trim()
+  if (redeemScript !== redeemScript.toLowerCase() || !/^[0-9a-f]+$/.test(redeemScript) || redeemScript.length % 2 !== 0) {
+    throw new Error('POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT must be a lowercase hex string. Refusing to enable the pool registry.')
+  }
+
+  try {
+    // Must decode as a script (the constructor parses the hex into opcodes).
+    // The deeper n-of-m / signature checks live in the ps009v2 helpers at auth
+    // time; this is only the structural gate.
+    new bitcore.Script(redeemScript) // eslint-disable-line no-new
+  } catch (err) {
+    throw new Error(`POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT does not decode as a valid script (${err.message}). Refusing to enable the pool registry.`)
+  }
+
+  // Minimal 2-of-3 shape check: OP_2 (52) ... OP_CHECKMULTISIG (ae).
+  if (!redeemScript.startsWith('52') || !redeemScript.endsWith('ae')) {
+    throw new Error('POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT must be a 2-of-3 multisig redeem script: OP_2 (52) ... OP_CHECKMULTISIG (ae). Refusing to enable the pool registry.')
+  }
+
+  // The integrity check that binds the two envs together: the address payload
+  // MUST be the HASH160 of the pinned redeem script. A mismatch means the two
+  // values describe different councils, so neither can be trusted.
+  const scriptHash = bitcore.crypto.Hash.sha256ripemd160(Buffer.from(redeemScript, 'hex')).toString('hex')
+  if (scriptHash !== decoded.hash) {
+    throw new Error(`POOL_REGISTRY_COUNCIL_ADDRESS payload ${decoded.hash} is not the hash160 of POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT (${scriptHash}). Refusing to enable the pool registry (fail closed).`)
+  }
+
+  return { address, redeemScript }
+}
+
+// PS009 v2 auth tier. Read at startup here (validated, so a typo refuses to
+// start) and re-read per auth decision by the adapter's readAuthTier().
+//
+// Docker environment variables are start-pinned: changing one requires a
+// container restart. The optional POOL_REGISTRY_AUTH_TIER_FILE (path to a file
+// whose trimmed content overrides the env value) is the RESTARTLESS path: an
+// operator can flip the tier (e.g. council -> interim rollback) by editing
+// that file, and the adapter picks it up on the next auth decision.
+const POOL_REGISTRY_AUTH_TIERS = ['interim', 'both', 'council']
+
+function parsePoolRegistryAuthTier (raw) {
+  if (raw === undefined || raw === null || raw === '') return 'interim'
+
+  const tier = String(raw).trim().toLowerCase()
+  if (!POOL_REGISTRY_AUTH_TIERS.includes(tier)) {
+    throw new Error(`POOL_REGISTRY_AUTH_TIER must be one of: ${POOL_REGISTRY_AUTH_TIERS.join(', ')}. Received: ${raw}`)
+  }
+
+  return tier
+}
+
 const poolRegistryController = parsePoolRegistryController(process.env.POOL_REGISTRY_CONTROLLER)
+const poolRegistryCouncil = parsePoolRegistryCouncil()
+const poolRegistryAuthTier = parsePoolRegistryAuthTier(process.env.POOL_REGISTRY_AUTH_TIER)
+const poolRegistryAuthTierFile = process.env.POOL_REGISTRY_AUTH_TIER_FILE
+  ? String(process.env.POOL_REGISTRY_AUTH_TIER_FILE).trim() || null
+  : null
 
 // How often the authority address history is refreshed. A zero interval would
 // busy-loop the wallet, so it is rejected at startup.
@@ -330,9 +431,28 @@ export default {
   //
   // The controller is the interim bootstrap authority: only a PSP1
   // announcement whose first input's prevout pays it is accepted. Long-term
-  // this is replaced by PS009 v2 council approval verification.
+  // this is replaced by PS009 v2 council approval verification (the council
+  // envs and auth tier below).
   poolRegistryController,
-  poolRegistryEnabled: !!poolRegistryController,
+
+  // PS009 v2 council auth (council migration Phase 1). The pin-service mirror is
+  // enabled when EITHER an interim controller OR the council env pair is set:
+  // the two env sets can each enable the adapter alone, and it is only disabled
+  // when both are absent (today's behavior).
+  //
+  // Which rule can actually authorise an announcement is decided per decision
+  // by the auth tier (poolRegistryAuthTier / POOL_REGISTRY_AUTH_TIER_FILE):
+  // - tier=interim with no controller env: nothing can be accepted (the
+  //   interim rule has no script to compare against, and the council rule is
+  //   only consulted at tier=both or tier=council).
+  // - tier=council with no council env pair: nothing can be accepted either.
+  // The adapter stays enabled so it can be flipped to a working tier without a
+  // restart when the file override is used.
+  poolRegistryCouncilAddress: poolRegistryCouncil.address,
+  poolRegistryCouncilRedeemScript: poolRegistryCouncil.redeemScript,
+  poolRegistryAuthTier,
+  poolRegistryAuthTierFile,
+  poolRegistryEnabled: !!(poolRegistryController || poolRegistryCouncil.address),
 
   // How often the authority address history is refreshed. Default: 5 minutes.
   poolRegistrySyncMs,

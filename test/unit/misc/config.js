@@ -175,11 +175,22 @@ describe('#config POOL_REGISTRY', () => {
     'POOL_REGISTRY_SEED_ADDRESS',
     'POOL_REGISTRY_SEED_VALID_FROM',
     'POOL_REGISTRY_SEED_SATS_PER_MB',
+    'POOL_REGISTRY_COUNCIL_ADDRESS',
+    'POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT',
+    'POOL_REGISTRY_AUTH_TIER',
+    'POOL_REGISTRY_AUTH_TIER_FILE',
     'ACCEPT_BCH_POOL_PAYMENT'
   ]
   const CONTROLLER = 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr'
   // The same P2PKH payload, encoded for testnet.
   const TESTNET_CONTROLLER = 'bchtest:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9u0sut59ll'
+  // The PS009 v2 2-of-3 council fixture (bitcore test scalars a1/b2/c3).
+  const COUNCIL_ADDRESS = 'bitcoincash:pze4t4mxj0k66hxnn664p3m4ak9hmhdlmgw787kmw9'
+  const COUNCIL_REDEEM_SCRIPT = '522102438a4f623099e7c238970a8481b03d449fd45cc2c2185e739b28f28ce5342bb3' +
+    '21036aa3da9b5c1d61956076cb3014ffdaa0996bacdae29ba4b89e39b4088f86ec78' +
+    '2103ab5d2e79cfd621b1b027ffb24e2453ed7fb571ba9a841ff0e2473466cabd168d53ae'
+  // A different 2-of-3 council vector (same shape, different hash160).
+  const OTHER_COUNCIL_ADDRESS = 'bitcoincash:prkvp7vrmyyf5t93f8rdm39e8zk05h5w0sa27uxqlr'
   let saved
 
   before(() => {
@@ -328,5 +339,124 @@ describe('#config POOL_REGISTRY', () => {
       validFromHeight: 899000,
       satsPerMb: 2500
     })
+  })
+
+  // ---------------------------------------------- PS009 v2 council envs
+
+  it('Should enable the registry from the council env pair alone and default the tier to interim', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_COUNCIL_ADDRESS = COUNCIL_ADDRESS
+    process.env.POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT = COUNCIL_REDEEM_SCRIPT
+
+    const config = (await importConfig('pool-registry-council0')).default
+
+    assert.isNull(config.poolRegistryController)
+    assert.isTrue(config.poolRegistryEnabled)
+    assert.equal(config.poolRegistryCouncilAddress, COUNCIL_ADDRESS)
+    assert.equal(config.poolRegistryCouncilRedeemScript, COUNCIL_REDEEM_SCRIPT)
+    assert.equal(config.poolRegistryAuthTier, 'interim')
+    assert.isNull(config.poolRegistryAuthTierFile)
+  })
+
+  it('Should accept the both and council auth tiers and the tier-file path', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = CONTROLLER
+    process.env.POOL_REGISTRY_AUTH_TIER = 'Council'
+    process.env.POOL_REGISTRY_AUTH_TIER_FILE = '/run/secrets/pool-registry-tier'
+
+    const config = (await importConfig('pool-registry-council1')).default
+
+    assert.equal(config.poolRegistryAuthTier, 'council')
+    assert.equal(config.poolRegistryAuthTierFile, '/run/secrets/pool-registry-tier')
+
+    delete process.env.POOL_REGISTRY_AUTH_TIER
+    process.env.POOL_REGISTRY_AUTH_TIER = 'both'
+    const both = (await importConfig('pool-registry-council2')).default
+    assert.equal(both.poolRegistryAuthTier, 'both')
+  })
+
+  it('Should refuse an unknown POOL_REGISTRY_AUTH_TIER value', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_CONTROLLER = CONTROLLER
+    process.env.POOL_REGISTRY_AUTH_TIER = 'yolo'
+
+    let threw = false
+    try {
+      await importConfig('pool-registry-council3')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'POOL_REGISTRY_AUTH_TIER')
+      assert.include(err.message, 'interim, both, council')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should require the council address and redeem script all-or-nothing', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_COUNCIL_ADDRESS = COUNCIL_ADDRESS
+
+    let threw = false
+    try {
+      await importConfig('pool-registry-council4')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'POOL_REGISTRY_COUNCIL_ADDRESS')
+      assert.include(err.message, 'all-or-nothing')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should refuse a council address that is not the hash160 of the pinned redeem script', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_COUNCIL_ADDRESS = OTHER_COUNCIL_ADDRESS
+    process.env.POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT = COUNCIL_REDEEM_SCRIPT
+
+    let threw = false
+    try {
+      await importConfig('pool-registry-council5')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'hash160')
+      assert.include(err.message, 'Refusing to enable the pool registry')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should refuse a council address that is not a mainnet P2SH20 address', async () => {
+    for (const key of KEYS) delete process.env[key]
+    // The controller is P2PKH (type 0), so it cannot be the council address.
+    process.env.POOL_REGISTRY_COUNCIL_ADDRESS = CONTROLLER
+    process.env.POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT = COUNCIL_REDEEM_SCRIPT
+
+    let threw = false
+    try {
+      await importConfig('pool-registry-council6')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'POOL_REGISTRY_COUNCIL_ADDRESS')
+      assert.include(err.message, 'P2SH20')
+    }
+
+    assert.equal(threw, true)
+  })
+
+  it('Should refuse a council redeem script that is not a 2-of-3 multisig script', async () => {
+    for (const key of KEYS) delete process.env[key]
+    process.env.POOL_REGISTRY_COUNCIL_ADDRESS = COUNCIL_ADDRESS
+    process.env.POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT = `76a914${'aa'.repeat(20)}88ac`
+
+    let threw = false
+    try {
+      await importConfig('pool-registry-council7')
+    } catch (err) {
+      threw = true
+      assert.include(err.message, 'POOL_REGISTRY_COUNCIL_REDEEM_SCRIPT')
+      assert.include(err.message, '2-of-3 multisig')
+    }
+
+    assert.equal(threw, true)
   })
 })
