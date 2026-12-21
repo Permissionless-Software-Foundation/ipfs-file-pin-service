@@ -51,8 +51,17 @@ const PoolRegistry = new mongoose.Schema({
   // same display-hex form the PSP1 decoder returns.
   prevRegistryTxid: { type: String, required: true, default: '0'.repeat(64) },
   // The interim controller address that authorised the announcement. Kept for
-  // audit; it is not used for comparison at validation time.
+  // audit; it is not used for comparison at validation time. Null when the
+  // announcement was authorised by the council rule instead.
   controllerAddress: { type: String },
+  // The council P2SH address that authorised the announcement, when the council
+  // rule accepted it (PS009 v2). Audit only, like controllerAddress.
+  councilAddress: { type: String },
+  // Which auth rule authorised this epoch ('interim' | 'council'). Audit marker
+  // for the transition window; not used for comparison at validation time.
+  authTier: { type: String },
+  // The PS009 v2 Approval Transaction that authorised a council announcement.
+  approvalTxid: { type: String },
   // Block height of the announcement TX. Null/undefined when unknown.
   height: {
     type: Number,
