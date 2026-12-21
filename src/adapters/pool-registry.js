@@ -307,10 +307,18 @@ class PoolRegistry {
       // stored epoch can validate claims.
       const seedAddress = this.config.poolRegistrySeed && this.config.poolRegistrySeed.address
       if (seedAddress) {
+        let seed
         try {
-          decodeMainnetAddress(seedAddress)
+          seed = decodeMainnetAddress(seedAddress)
         } catch (err) {
           throw new Error(`POOL_REGISTRY_SEED_ADDRESS must be a mainnet pool address: ${err.message}.`)
+        }
+        // A stored seed epoch can validate claims until the first successful sync
+        // deletes it, so the seed must satisfy the same P2SH32 rule as announced
+        // records (_validateRecord). Accepting a P2PKH or P2SH20 seed would let
+        // claims be pointed at an address that is not a CashScript pool.
+        if (seed.type !== 1 || seed.addressType !== 'P2SH32') {
+          throw new Error(`POOL_REGISTRY_SEED_ADDRESS must be a mainnet CashScript P2SH32 pool address with a 32-byte hash; got ${seed.addressType} with a ${seed.hash.length / 2}-byte hash.`)
         }
       }
     }
@@ -524,6 +532,19 @@ class PoolRegistry {
   async _ensureSeed (epochs) {
     const seed = this.config.poolRegistrySeed
     if (!seed || epochs.length > 0) return epochs
+
+    // Config already validates this at startup. Keep the guard here too so a
+    // programmatic config cannot bypass the constructor check and store a
+    // non-P2SH32 seed epoch that validates claims.
+    let seedDecoded
+    try {
+      seedDecoded = decodeMainnetAddress(seed.address)
+    } catch (err) {
+      throw new Error(`POOL_REGISTRY_SEED_ADDRESS must be a mainnet pool address: ${err.message}.`)
+    }
+    if (seedDecoded.type !== 1 || seedDecoded.addressType !== 'P2SH32') {
+      throw new Error(`POOL_REGISTRY_SEED_ADDRESS must be a mainnet CashScript P2SH32 pool address with a 32-byte hash; got ${seedDecoded.addressType} with a ${seedDecoded.hash.length / 2}-byte hash.`)
+    }
 
     const doc = {
       registryTxid: 'seed',
