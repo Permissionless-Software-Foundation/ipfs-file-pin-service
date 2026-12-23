@@ -81,8 +81,8 @@ anything other than `false` (default `true`).
    responds **503** if the address/rate is unset/unusable or (registry tier) no
    epoch resolves.
 2. Client: `requiredSats = requiredSats({ fileSizeBytes, satsPerMb })`.
-   The 100 KB minimum charge is inside that helper; clients must not add a floor
-   of their own.
+   The flat 4,000-sat minimum payment is inside that helper; clients must not
+   add a floor of their own.
 3. Client: send `requiredSats` (plus fee) to `address`.
 4. Client: build the Pin Claim with the **payment txid** in claim field 2 and
    broadcast it, then notify `POST /ipfs/pin-claim` (wire format unchanged).
@@ -96,16 +96,21 @@ re-export:
 ```
 requiredSats({ fileSizeBytes, satsPerMb }) =
     max( ceil( fileSizeBytes / 1e6 * satsPerMb ),
-         ceil( 0.1 * satsPerMb ),
-         546 )
+         4000 )
 ```
 
-- Files ≥ 100 KB are metered: `ceil(bytes / 1e6 * satsPerMb)`.
-- Files < 100 KB pay the 100 KB floor: `ceil(0.1 * satsPerMb)`.
-- The floor is never below the BCH dust limit (546 sats).
-- The floor is a pricing rule applied *before* the 98% tolerance.
-- The helper uses integer math so a file of exactly 100 KB does not ceil up to
-  the floor + 1.
+- A flat 4,000-sat minimum payment applies to every non-zero rate; it replaced
+  the old 100 KB minimum charge and subsumes the 546-sat dust bound.
+- Above the floor, files are metered: `ceil(bytes / 1e6 * satsPerMb)`.
+- At 5,700 sats/MB the minimum binds for files below 701,754 bytes
+  (4,000 × 1e6 / 5,700).
+- A zero rate yields zero (no price to round up); callers reject it under their
+  own policy (F7).
+- The floor is a pricing rule applied *before* the 98% tolerance, and
+  `minimumAcceptedSats()` is bounded below by the same 4,000 sats:
+  `max(floor(required * 98 / 100), 4000)`.
+- The helper uses integer math so a file of exactly 1 MB does not ceil up to the
+  metered amount + 1.
 
 ## High-Level Pin Claim Processing Workflow
 
@@ -216,7 +221,8 @@ requiredSats({ fileSizeBytes, satsPerMb }) =
     retry path never re-resolves the registry, so a transient sync failure, a
     later backdated announcement or unsetting the controller cannot re-price or
     invalidate an already-accepted claim.
-  - Pass if `satsPaid >= floor(required * 98 / 100)` (98% tolerance). No USD
+  - Pass if `satsPaid >= max(floor(required * 98 / 100), 4000)` (98% tolerance,
+    bounded below by the flat 4,000-sat minimum payment). No USD
     oracle, no historical price lookup, no fallback price.
   - Fail closed if `SATS_PER_MB` / `PAYOUT_ADDRESS` are unset or unusable, and
     on any unexpected error.
@@ -235,8 +241,9 @@ See [periodic-pin-retry.md](./periodic-pin-retry.md) for a full explanation. Sum
 - Soft-quarantine budget occasionally revives exhausted CIDs after a cooldown (no global `downloadTries` reset)
 - On failed download (including timeout/throw): increments `downloadTries`, sets `lastDownloadAttempt` and exponential `nextRetryAt`
 - On success: pins, DHT-provides, and sets `dataPinned: true`, `validClaim: true`
-- Payment is re-checked on every retry with the same rule (2 MB file, 2000
-  sats/MB → 4000 sats required, 3920 sats accepted).
+- Payment is re-checked on every retry with the same rule (2 MB file, 5700
+  sats/MB → 11,400 sats required, 11,172 sats accepted; a small file requires
+  4,000 sats and accepts no less than 4,000).
 
 ### 6. **Error Handling & Cleanup**
 - **Failed Downloads**: Both submit-time and timer paths record failures via `_recordDownloadFailure` so impossible CIDs age out of the hot path
@@ -254,7 +261,7 @@ See [periodic-pin-retry.md](./periodic-pin-retry.md) for a full explanation. Sum
 | F2 | Wrong address: the payment went somewhere other than the payout address |
 | F3 | Registry tier: no confirmed claim height, no epoch at that height, or payment to the wrong epoch address |
 | F4 | Payment TX unfetchable (txid unknown, or the TX cannot be retrieved) |
-| F5 | Insufficient sats: `satsPaid < floor(required * 0.98)` |
+| F5 | Insufficient sats: `satsPaid < max(floor(required * 0.98), 4000)` |
 | F6 | Presented TX is not a BCH payment to the payout address |
 | F7 | Misconfiguration (`SATS_PER_MB` / `PAYOUT_ADDRESS` unset, or payments disabled) |
 | F8 | Address canonicalization failure (config address or payment output) |
@@ -336,7 +343,7 @@ schema so old documents still load.
 - **Asynchronous Processing**: Submit returns immediately while pinning continues in the background
 - **Dual Paths**: Immediate `pinCid()` on submit, plus Timer Controller retries via `_tryToGetCid`
 - **Fair Retries**: Unpinned-only selection, exponential backoff, quarantine budget instead of blanket try resets
-- **Economic Validation**: BCH payment to one configured payout address, priced in fixed sats/MB with a 100 KB floor and a 98% tolerance
+- **Economic Validation**: BCH payment to one configured payout address, priced in fixed sats/MB with a flat 4,000-sat minimum payment and a 98% tolerance
 - **Fail Closed**: missing payout address/rate, unusable addresses and unfetchable payment TXs all reject the claim
 - **Renewals**: Same CID can be re-submitted with a new payment/claim TX; prior TXIDs stored in `claimTxids` / `pobTxids`
 - **Duplicate Prevention**: In-memory pin tracker plus DB state (`validClaim` / `dataPinned` / `nextRetryAt`)
