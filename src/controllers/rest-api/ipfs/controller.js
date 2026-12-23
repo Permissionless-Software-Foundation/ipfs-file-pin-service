@@ -359,7 +359,7 @@ class IpfsRESTControllerLib {
    *       "cid": "bafkreigdjrcalphehng2fu7wa3ko3z6hzxn3guij3pficgwjjmi74sci44",
    *       "pinStatus": "pinned",
    *       "pinned": true,
-   *       "paid": 546
+   *       "paid": 4000
    *     }
    *
    * @apiError UnprocessableEntity txid is not a 64-character hex string

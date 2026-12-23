@@ -267,9 +267,8 @@ exhausted CID may be revived. Do not rely on an automatic restart.
 
 1. Client asks `GET /ipfs/payment-address` -> `{ address, satsPerMb }`.
 2. Client computes `requiredSats({ fileSizeBytes, satsPerMb })`:
-   `max(ceil(bytes / 1e6 * satsPerMb), ceil(0.1 * satsPerMb), 546)`. The 100 KB
-   floor and the 546-sat dust bound are inside the helper -- clients must not add
-   their own floor.
+   `max(ceil(bytes / 1e6 * satsPerMb), 4000)`. The flat 4,000-sat minimum
+   payment is inside the helper -- clients must not add their own floor.
 3. Client sends `requiredSats` (plus fee) to `address`.
 4. Client builds the Pin Claim with the **payment txid** in claim field 2 and
    broadcasts it, then `psf-slp-indexer-g2` webhooks the claim to
@@ -620,14 +619,14 @@ check; use the tag you built from, or a file that only exists in the release.
 | Version | Obligation |
 | --- | --- |
 | v2.0.0 | Set your own `PAYOUT_ADDRESS` and a `SATS_PER_MB`; without a rate every claim fails closed (F7). Token-burn claims are no longer valid |
-| v2.0.1 | None (dust floor is inside the shared helper) |
+| v2.0.1 | None (minimum payment is inside the shared helper) |
 | v2.0.2 | None to configure |
 | v2.0.3 | **Migration:** MongoDB 8.0 will not start on a 4.2 data dir -- `mongodump` / restore |
 | v2.3.0 | Opt-in: registry config + a controller address, if you want the multi-operator tier |
 | v2.4.0 | Needed if a consumer proxies pin ops to you (`getPaymentAddress`, `getPinStatus`) |
 | v2.4.2 | Behaviour change: F9 rejects payment txid reuse across CIDs |
 | v2.5.0 | **Migration:** run `scripts/dedupe-proof-of-burn.js` (dry run, then `--apply --confirm-prod`) |
-| Unreleased | `pin-by-payment` route is additive; upgrade the provider before the consumer routes to it |
+| Unreleased | `pin-by-payment` route is additive; upgrade the provider before the consumer routes to it. PS010 floor amendment: `requiredSats()` is `max(metered, 4,000)` and `minimumAcceptedSats()` is `max(floor(required*0.98), 4,000)`. Deploy clients before this validator (old client 570 sats vs new floor = F5 rejections) |
 
 ### 5.4 F9 and dedupe: what you actually owe
 

@@ -17,7 +17,7 @@
 */
 
 // Local libraries
-import { requiredSats, DUST_SATS } from './required-sats.js'
+import { requiredSats, MIN_PAYMENT_SATS } from './required-sats.js'
 
 // CashAddr parameters (https://github.com/bitcoincashorg/bitcoincash.org/blob/master/spec/cashaddr.md)
 const CHARSET = 'qpzry9x8gf2tvdw0s3jn54khce6mua7l'
@@ -342,11 +342,12 @@ export function minimumAcceptedSats (inObj = {}) {
   const required = requiredSats({ fileSizeBytes, satsPerMb })
 
   // Integer math, so required=200 => 196 and not 195 due to 196.00000000000003.
-  // The tolerance is additionally bounded below by the dust limit: the
-  // validator must never accept a payment below what the network would relay.
+  // The tolerance is additionally bounded below by the flat 4,000-sat minimum
+  // payment (PS010 §3.3/§7): the validator must never accept less than the
+  // protocol's minimum payment.
   return Math.max(
     Math.floor((required * TOLERANCE_PERCENT) / 100),
-    DUST_SATS
+    MIN_PAYMENT_SATS
   )
 }
 

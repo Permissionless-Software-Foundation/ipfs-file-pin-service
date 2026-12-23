@@ -11,13 +11,13 @@ This project runs a [Helia](https://github.com/ipfs/helia) IPFS node and REST AP
 The service is activated by [psf-slp-indexer-g2](https://github.com/Permissionless-Software-Foundation/psf-slp-indexer-g2), via a webhook when it detects a new Pin Claim on the blockchain. It depends on [psf-bch-api](https://github.com/Permissionless-Software-Foundation/psf-bch-api) to interact with the BCH blockchain. When a new [Pin Claim](https://github.com/Permissionless-Software-Foundation/specifications/blob/master/ps010-file-pinning-protocol.md) is detected on the blockchain, the service:
 
 1. Validates that a BCH payment to the service's payout address was submitted with the claim (PS010 v2.0.0, BCH-only). The claim's `proofOfBurnTxid` field holds the payment txid (field name retained, PS010 §5.2).
-2. Verifies that the amount paid meets `requiredSats()` for the file size (100 KB floor, 98% tolerance).
+2. Verifies that the amount paid meets `requiredSats()` for the file size (flat 4,000-sat minimum payment, 98% tolerance).
 3. Downloads the IPFS content and pins it to the local Helia node.
 4. Serves the pinned content via HTTP download and view endpoints.
 
 ## Features
 
-- **Blockchain-Validated Pinning** -- Processes Pin Claims from the Bitcoin Cash blockchain and validates the BCH payment made to the configured payout address, named by the claim's `proofOfBurnTxid` field (the payment txid; field name retained), priced in satoshis per MB with a locked 100 KB minimum charge.
+- **Blockchain-Validated Pinning** -- Processes Pin Claims from the Bitcoin Cash blockchain and validates the BCH payment made to the configured payout address, named by the claim's `proofOfBurnTxid` field (the payment txid; field name retained), priced in satoshis per MB with a flat 4,000-sat minimum payment.
 - **Embedded Helia IPFS Node** -- Runs a full Helia IPFS node with TCP, WebSocket, and optional WebRTC transports. Supports circuit relay for nodes behind NATs/firewalls.
 - **Dual API Interface** -- Exposes both a REST API over HTTP and a JSON-RPC API over IPFS for decentralized access.
 - **File Downloads and Viewing** -- Serves pinned content via HTTP endpoints for direct file download and in-browser viewing.

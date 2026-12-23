@@ -2117,35 +2117,39 @@ describe('#ipfs-use-case', () => {
       assert.equal(result, false)
     })
 
-    it('should return true when the BCH payment covers the dust-bounded floor', async () => {
-      // 50 KB file pays the floor: 100 KB charge at 2000 sats/MB = 200 sats,
-      // dust-bounded to 546. A payment above the floor must be accepted.
-      const inObj = { fileSize: 50000, satsPaid: 600 }
+    it('should return true when the BCH payment covers the flat minimum payment', async () => {
+      // 50 KB file: 100 KB of metered price at 2000 sats/MB would be 200 sats,
+      // but the flat 4,000-sat minimum payment sets the quote. A payment at
+      // the minimum must be accepted.
+      const inObj = { fileSize: 50000, satsPaid: 4000 }
 
       const result = await uut.validateSizeAndPayment(inObj)
       assert.equal(result, true)
     })
 
-    it('should reject a payment below the dust-bounded floor (F5)', async () => {
-      // 50 KB file paying the old 100 KB floor (200 sats) is now below both
-      // the dust-bounded floor (546) and its 98% tolerance (535).
-      const inObj = { fileSize: 50000, satsPaid: 200 }
+    it('should reject a payment below the flat minimum payment (F5)', async () => {
+      // 50 KB file paying the old 100 KB/dust floor (546 sats) is below the
+      // 4,000-sat minimum payment (and its 98% tolerance).
+      const inObj = { fileSize: 50000, satsPaid: 546 }
 
       const result = await uut.validateSizeAndPayment(inObj)
       assert.equal(result, false)
     })
 
     it('should accept a payment within the 98% tolerance', async () => {
-      // 1 MB (well, 1,000,000 bytes) at 2000 sats/MB requires 2000 sats.
-      // 98% of 2000 = 1960 sats must be accepted.
-      const inObj = { fileSize: 1000000, satsPaid: 1960 }
+      // 1,000,000 bytes at 2000 sats/MB requires 4,000 sats (the flat minimum
+      // payment), so the tolerance floor stays at 4,000. At 5700 sats/MB the
+      // requirement is 5,700 and 98% (5,586 sats) is accepted.
+      uut.config.satsPerMb = 5700
+      const inObj = { fileSize: 1000000, satsPaid: 5586 }
 
       const result = await uut.validateSizeAndPayment(inObj)
       assert.equal(result, true)
     })
 
     it('should return false if the payment is below the 98% tolerance (F5)', async () => {
-      const inObj = { fileSize: 1000000, satsPaid: 1959 }
+      uut.config.satsPerMb = 5700
+      const inObj = { fileSize: 1000000, satsPaid: 5585 }
 
       const result = await uut.validateSizeAndPayment(inObj)
       assert.equal(result, false)

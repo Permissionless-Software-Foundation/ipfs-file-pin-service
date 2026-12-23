@@ -453,21 +453,22 @@ describe('#pool-registry-validation', () => {
   })
 
   it('should price historical claims at the epoch rate with the 98% tolerance boundary', async () => {
-    // The epoch rate (4000) deliberately differs from config.satsPerMb (2000),
+    // The epoch rate (8000) deliberately differs from config.satsPerMb (2000),
     // so a validator that ignores epoch.satsPerMb cannot pass this test.
-    uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 4000)])
+    uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 8000)])
     const claim = makeClaimTx({ paymentTxid: PAYMENT_TXID, claimTxid: CLAIM_TXID, claimHeight: 915000, confirmations: 3 })
     const intakeFacts = {
       paymentKind: 'bch-pool',
       registryTxid: TXID_E0,
       epochValidFromHeight: 900000,
-      epochSatsPerMb: 4000,
+      epochSatsPerMb: 8000,
       payoutAddress: POOL_A
     }
 
-    // 1,000,000 bytes at 4000 sats/MB requires 4000 sats; 98% floor = 3920.
-    const accepted = await uut.validateSizeAndPayment({ ...intakeFacts, fileSize: 1000000, satsPaid: 3920, claimTxDetails: claim })
-    const rejected = await uut.validateSizeAndPayment({ ...intakeFacts, fileSize: 1000000, satsPaid: 3919, claimTxDetails: claim })
+    // 1,000,000 bytes at 8000 sats/MB requires 8000 sats; 98% floor = 7840.
+    // At the config rate (2000) the flat 4,000-sat minimum would apply instead.
+    const accepted = await uut.validateSizeAndPayment({ ...intakeFacts, fileSize: 1000000, satsPaid: 7840, claimTxDetails: claim })
+    const rejected = await uut.validateSizeAndPayment({ ...intakeFacts, fileSize: 1000000, satsPaid: 7839, claimTxDetails: claim })
 
     assert.isTrue(accepted)
     assert.isFalse(rejected)
@@ -565,7 +566,7 @@ describe('#pool-registry-validation', () => {
         epochValidFromHeight: 900000,
         epochSatsPerMb: 2000,
         payoutAddress: POOL_A,
-        satsPaid: 1960,
+        satsPaid: 4000,
         dataPinned: false,
         save: sandbox.stub().resolves(true),
         ...overrides
@@ -612,7 +613,7 @@ describe('#pool-registry-validation', () => {
         epochValidFromHeight: 920000,
         epochSatsPerMb: 2000,
         payoutAddress: POOL_A,
-        satsPaid: 1960
+        satsPaid: 4000
       })
 
       const result = await uut._tryToGetCid({ pinData })
@@ -631,7 +632,7 @@ describe('#pool-registry-validation', () => {
       uut.adapters.poolRegistry = makeRegistry([epoch(TXID_E0, POOL_A, 900000, 2000)], { enabled: false })
       stubPinSuccess()
       const deleteOne = stubDeleteTracking()
-      const pinData = makePinRecord({ satsPaid: 1960 })
+      const pinData = makePinRecord({ satsPaid: 4000 })
 
       const result = await uut._tryToGetCid({ pinData })
 

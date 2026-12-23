@@ -348,48 +348,49 @@ describe('#bch-payment', () => {
   })
 
   describe('#minimumAcceptedSats', () => {
-    it('should apply the 98% tolerance to the floored requirement, dust-bounded', () => {
-      // 50 KB => floor 546 sats (dust-bound); 98% of 546 = 535.08 → 535, but
-      // the dust limit dominates, so the floor is 546.
+    it('should bound the 98% tolerance below by the flat 4,000-sat minimum payment', () => {
+      // 50 KB @ 2000 sats/MB => required 4,000 (flat minimum payment); 98% is
+      // 3,920, but the minimum payment dominates, so the floor is 4,000.
       const result = minimumAcceptedSats({ fileSizeBytes: 50000, satsPerMb: 2000 })
 
-      assert.equal(result, 546)
+      assert.equal(result, 4000)
     })
 
     it('should use integer math (required * 98 / 100), not float multiplication', () => {
-      // 150 KB => 546 (dust-bound floor); see above.
-      const result = minimumAcceptedSats({ fileSizeBytes: 150000, satsPerMb: 2000 })
+      // 1 MB @ 5700 sats/MB => required 5,700 (above the minimum payment);
+      // 98% = 5,586.
+      const result = minimumAcceptedSats({ fileSizeBytes: 1000000, satsPerMb: 5700 })
 
-      assert.equal(result, 546)
+      assert.equal(result, 5586)
     })
 
-    it('should apply the tolerance above the dust floor', () => {
-      // 1 MB at 2000 sats/MB => required 2000, 98% = 1960, above dust.
-      const result = minimumAcceptedSats({ fileSizeBytes: 1000000, satsPerMb: 2000 })
+    it('should apply the tolerance above the minimum payment floor', () => {
+      // 2 MB @ 5700 sats/MB => required 11,400, 98% = 11,172, above 4,000.
+      const result = minimumAcceptedSats({ fileSizeBytes: 2000000, satsPerMb: 5700 })
 
-      assert.equal(result, 1960)
+      assert.equal(result, 11172)
     })
   })
 
   describe('#validatePayment', () => {
     it('should pass when the payment covers the requirement', () => {
       const result = validatePayment({
-        satsPaid: 2000,
+        satsPaid: 5700,
         fileSizeBytes: 1000000,
-        satsPerMb: 2000,
+        satsPerMb: 5700,
         payoutAddress: PAYOUT_ADDRESS
       })
 
       assert.equal(result.valid, true)
-      assert.equal(result.required, 2000)
-      assert.equal(result.minimumAccepted, 1960)
+      assert.equal(result.required, 5700)
+      assert.equal(result.minimumAccepted, 5586)
     })
 
     it('should pass exactly at the 98% boundary', () => {
       const result = validatePayment({
-        satsPaid: 1960,
+        satsPaid: 5586,
         fileSizeBytes: 1000000,
-        satsPerMb: 2000,
+        satsPerMb: 5700,
         payoutAddress: PAYOUT_ADDRESS
       })
 
@@ -398,16 +399,39 @@ describe('#bch-payment', () => {
 
     it('should fail one satoshi below the 98% boundary (F5)', () => {
       const result = validatePayment({
-        satsPaid: 1959,
+        satsPaid: 5585,
         fileSizeBytes: 1000000,
-        satsPerMb: 2000,
+        satsPerMb: 5700,
         payoutAddress: PAYOUT_ADDRESS
       })
 
       assert.equal(result.valid, false)
       assert.include(result.details, 'F5')
-      assert.equal(result.required, 2000)
-      assert.equal(result.minimumAccepted, 1960)
+      assert.equal(result.required, 5700)
+      assert.equal(result.minimumAccepted, 5586)
+    })
+
+    it('should enforce the flat 4,000-sat minimum payment on small files (F5)', () => {
+      // 10 KB @ 2000 sats/MB meters 20 sats, so required = 4,000 and the
+      // minimum payment floor keeps minimumAccepted at 4,000 (no 98% dip).
+      const below = validatePayment({
+        satsPaid: 3999,
+        fileSizeBytes: 10000,
+        satsPerMb: 2000,
+        payoutAddress: PAYOUT_ADDRESS
+      })
+      assert.equal(below.valid, false)
+      assert.include(below.details, 'F5')
+      assert.equal(below.required, 4000)
+      assert.equal(below.minimumAccepted, 4000)
+
+      const exact = validatePayment({
+        satsPaid: 4000,
+        fileSizeBytes: 10000,
+        satsPerMb: 2000,
+        payoutAddress: PAYOUT_ADDRESS
+      })
+      assert.equal(exact.valid, true)
     })
 
     it('should fail when nothing was paid to the payout address (F2/F6)', () => {
