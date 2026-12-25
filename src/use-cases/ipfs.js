@@ -30,6 +30,7 @@ import PinEntity from '../entities/pin.js'
 import { derivePinStatus } from '../entities/pin-status.js'
 import config from '../../config/index.js'
 import LocalPinsEntity from '../entities/local-pins.js'
+import { MIN_PAYMENT_SATS } from './required-sats.js'
 import { sumSatsToPayout, validatePayment, normalizeMainnetAddress } from './bch-payment.js'
 
 // Lighthouse mirror defaults. Every pinned file is a plain (unwrapped) single
@@ -455,6 +456,8 @@ class IpfsUseCases {
       return {
         address: epoch.poolAddress,
         satsPerMb: epoch.satsPerMb,
+        minPaymentSats: MIN_PAYMENT_SATS,
+        pricingFormula: 'required = max(ceil(fileSizeBytes / 1000000 * satsPerMb), minPaymentSats)',
         validFromHeight: epoch.validFromHeight,
         registryTxid: epoch.registryTxid
       }
@@ -485,7 +488,12 @@ class IpfsUseCases {
       throw configErr
     }
 
-    return { address, satsPerMb }
+    return {
+      address,
+      satsPerMb,
+      minPaymentSats: MIN_PAYMENT_SATS,
+      pricingFormula: 'required = max(ceil(fileSizeBytes / 1000000 * satsPerMb), minPaymentSats)'
+    }
   }
 
   // Decode field 2 (the payment txid) from a claim's OP_RETURN, per PS010

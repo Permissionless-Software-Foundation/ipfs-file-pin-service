@@ -181,14 +181,24 @@ describe('#pool-registry-validation', () => {
     }
   }
 
-  it('should keep the Phase-1 payment-address response byte-identical when the registry is unset', async () => {
+  it('should include the PS010 floor fields in the payment-address response when the registry is unset', async () => {
+    // Amended 2026-12-25: the response now carries minPaymentSats + pricingFormula
+    // (PS010 §3.3 flat 4,000-sat minimum). Live harm on 12-25: an external client
+    // computed a metered-only quote (1,780 sats for ~312 KB) from satsPerMb alone,
+    // paid it to the pool, and was F5-rejected in a retry loop — the public
+    // surface must publish the floor so clients quote correctly.
     uut.config.poolRegistryController = null
     uut.config.poolRegistryEnabled = false
     delete uut.adapters.poolRegistry
 
     const result = await uut.getPaymentAddress()
 
-    assert.deepEqual(result, { address: PAYOUT_ADDRESS, satsPerMb: 2000 })
+    assert.deepEqual(result, {
+      address: PAYOUT_ADDRESS,
+      satsPerMb: 2000,
+      minPaymentSats: 4000,
+      pricingFormula: 'required = max(ceil(fileSizeBytes / 1000000 * satsPerMb), minPaymentSats)'
+    })
   })
 
   it('should serve the static mainnet config without ever consulting the registry when it is unset', async () => {
@@ -197,7 +207,10 @@ describe('#pool-registry-validation', () => {
     uut.adapters.poolRegistry = tripwireRegistry()
 
     assert.isFalse(uut._registryEnabled())
-    assert.deepEqual(await uut.getPaymentAddress(), { address: PAYOUT_ADDRESS, satsPerMb: 2000 })
+    const addr = await uut.getPaymentAddress()
+    assert.equal(addr.address, PAYOUT_ADDRESS)
+    assert.equal(addr.satsPerMb, 2000)
+    assert.equal(addr.minPaymentSats, 4000)
     assert.deepEqual(await uut.getPoolRegistry(), { success: true, epochs: [] })
   })
 
@@ -260,6 +273,8 @@ describe('#pool-registry-validation', () => {
     assert.deepEqual(result, {
       address: POOL_B,
       satsPerMb: 3000,
+      minPaymentSats: 4000,
+      pricingFormula: 'required = max(ceil(fileSizeBytes / 1000000 * satsPerMb), minPaymentSats)',
       validFromHeight: 920000,
       registryTxid: TXID_E1
     })
@@ -276,6 +291,8 @@ describe('#pool-registry-validation', () => {
     assert.deepEqual(result, {
       address: POOL_A,
       satsPerMb: 2000,
+      minPaymentSats: 4000,
+      pricingFormula: 'required = max(ceil(fileSizeBytes / 1000000 * satsPerMb), minPaymentSats)',
       validFromHeight: 900000,
       registryTxid: TXID_E0
     })
@@ -305,6 +322,8 @@ describe('#pool-registry-validation', () => {
     assert.deepEqual(paymentAddress, {
       address: POOL_B,
       satsPerMb: 3000,
+      minPaymentSats: 4000,
+      pricingFormula: 'required = max(ceil(fileSizeBytes / 1000000 * satsPerMb), minPaymentSats)',
       validFromHeight: 920000,
       registryTxid: TXID_E1
     })

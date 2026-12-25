@@ -388,7 +388,9 @@ describe('#FilePinRPC', () => {
       const rpcData = { payload: { params: { endpoint: 'getPaymentAddress' } } }
       const quote = {
         address: 'bitcoincash:qrhmpdplkmr2lwf8ekusaxzqntx7c9hp9utzcvkjcr',
-        satsPerMb: 2000
+        satsPerMb: 2000,
+        minPaymentSats: 4000,
+        pricingFormula: 'required = max(ceil(fileSizeBytes / 1000000 * satsPerMb), minPaymentSats)'
       }
       sandbox.stub(uut.useCases.ipfs, 'getPaymentAddress').resolves(quote)
 
@@ -397,11 +399,13 @@ describe('#FilePinRPC', () => {
       assert.equal(result.success, true)
       assert.equal(result.status, 200)
       assert.equal(result.endpoint, 'getPaymentAddress')
-      assert.equal(result.message, 'BCH payment address and sats-per-MB rate to pay for a pin')
+      assert.equal(result.message, 'BCH payment address, sats-per-MB rate, and flat minimum payment (PS010 floor) to pay for a pin')
       // The quote fields must be at the top level, so a consumer can relay the
       // document untouched.
       assert.equal(result.address, quote.address)
       assert.equal(result.satsPerMb, quote.satsPerMb)
+      assert.equal(result.minPaymentSats, quote.minPaymentSats)
+      assert.equal(result.pricingFormula, quote.pricingFormula)
     })
 
     it('should return the registry epoch fields when the pool registry is enabled', async () => {
