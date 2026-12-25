@@ -246,7 +246,7 @@ class FilePinRPC {
         endpoint: 'getPaymentAddress',
         success: true,
         status: 200,
-        message: 'BCH payment address and sats-per-MB rate to pay for a pin'
+        message: 'BCH payment address, sats-per-MB rate, and flat minimum payment (PS010 floor) to pay for a pin'
       }
     } catch (err) {
       console.error('Error in getPaymentAddress(): ', err)
