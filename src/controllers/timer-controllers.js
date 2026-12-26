@@ -32,6 +32,7 @@ class TimerControllers {
 
     // Bind 'this' object to all subfunctions.
     this.pinCids = this.pinCids.bind(this)
+    this.retryMirror = this.retryMirror.bind(this)
     this.reportQueueSize = this.reportQueueSize.bind(this)
     this.startTimers = this.startTimers.bind(this)
     this.stopTimers = this.stopTimers.bind(this)
@@ -40,6 +41,8 @@ class TimerControllers {
     // Encapsulate constants (pin retry tunables from config)
     this.FIRST_PIN_CID_DELAY = 60000 * 4 // 4 minutes
     this.PIN_CID_INTERVAL = this.config.pinRetryIntervalMs
+    this.FIRST_MIRROR_RETRY_DELAY = 60000 * 5 // 5 minutes
+    this.MIRROR_RETRY_INTERVAL = this.config.mirrorRetryIntervalMs
     this.REPORT_QUEUE_SIZE_INTERVAL = 60000 * 2 // 2 minutes
     this.CLEAN_USAGE_INTERVAL = 60000 * 60 // 1 hour
     this.cleanUsage = this.cleanUsage.bind(this)
@@ -55,6 +58,9 @@ class TimerControllers {
     // the Helia node has had time to connect to the IPFS network.
     setTimeout(this.pinCids, this.FIRST_PIN_CID_DELAY)
 
+    // Start the mirror retry queue a few minutes after startup.
+    setTimeout(this.retryMirror, this.FIRST_MIRROR_RETRY_DELAY)
+
     // Periodically report the number of files in the download queue
     setInterval(this.reportQueueSize, this.REPORT_QUEUE_SIZE_INTERVAL)
 
@@ -69,6 +75,7 @@ class TimerControllers {
 
   stopTimers () {
     clearInterval(this.pinCidsHandle)
+    clearInterval(this.retryMirrorHandle)
     clearInterval(this.cleanUsageHandle)
     clearInterval(this.backupUsageHandle)
   }
@@ -209,6 +216,85 @@ class TimerControllers {
       console.error('Error in timer-controllers.js/pinCids(): ', err)
       // Do not throw an error. This is a top-level function.
       this.pinCidsHandle = setInterval(this.pinCids, this.PIN_CID_INTERVAL)
+      return false
+    }
+  }
+
+  // Periodically retry failed Lighthouse mirrors. Selection mirrors pinCids()
+  // in shape: pick eligible pin models, retry each, then re-arm the interval.
+  async retryMirror () {
+    try {
+      let now = new Date()
+      console.log(`retryMirror() Timer Controller STARTED at ${now.toLocaleString()}`)
+
+      // Stop the timer interval from executing if a previous instance is still
+      // executing.
+      clearInterval(this.retryMirrorHandle)
+
+      const Pins = this.adapters.localdb.Pins
+      const nowMs = Date.now()
+      const batchSize = this.config.mirrorRetryBatchSize
+      const maxTries = this.config.mirrorRetryMaxTries
+
+      // Legacy error records may predate the retry bookkeeping fields, so treat
+      // a missing/null mirrorTries or nextMirrorRetryAt as eligible (the schema
+      // defaults are 0, i.e. immediately eligible).
+      const candidates = await Pins.find({
+        dataPinned: true,
+        validClaim: true,
+        lighthouseStatus: 'error',
+        $and: [
+          {
+            $or: [
+              { mirrorTries: { $lt: maxTries } },
+              { mirrorTries: { $exists: false } },
+              { mirrorTries: null }
+            ]
+          },
+          {
+            $or: [
+              { nextMirrorRetryAt: { $lte: nowMs } },
+              { nextMirrorRetryAt: { $exists: false } },
+              { nextMirrorRetryAt: null }
+            ]
+          }
+        ]
+      })
+        .sort({ mirrorTries: 1, recordTime: -1 })
+        .limit(batchSize)
+
+      let uploaded = 0
+      let failing = 0
+
+      for (const thisPin of candidates) {
+        const triesBefore = thisPin.mirrorTries || 0
+        const result = await this.useCases.ipfs.retryMirrorForPin(thisPin)
+
+        if (result && result.status === 'uploaded') {
+          uploaded++
+        } else if (result && result.status === 'error') {
+          failing++
+          const triesAfter = thisPin.mirrorTries || 0
+          // Alert only on the run where the pin transitions to exhausted.
+          if (triesBefore < maxTries && triesAfter >= maxTries) {
+            console.error(`ALERT: Lighthouse mirror exhausted for CID ${thisPin.cid} (${triesAfter} tries). Manual attention required. The pin remains locally pinned; gateway retrieval unavailable until healed.`)
+          }
+        }
+      }
+
+      console.log(`retryMirror() Timer Controller: ${candidates.length} candidates, ${uploaded} re-uploaded, ${failing} still failing`)
+
+      now = new Date()
+      console.log(`retryMirror() Timer Controller FINISHED at ${now.toLocaleString()}`)
+
+      // Restart the timer interval after it completes.
+      this.retryMirrorHandle = setInterval(this.retryMirror, this.MIRROR_RETRY_INTERVAL)
+
+      return true
+    } catch (err) {
+      console.error('Error in timer-controllers.js/retryMirror(): ', err)
+      // Do not throw an error. This is a top-level function.
+      this.retryMirrorHandle = setInterval(this.retryMirror, this.MIRROR_RETRY_INTERVAL)
       return false
     }
   }

@@ -84,6 +84,10 @@ class IpfsUseCaseMock {
     return true
   }
 
+  async retryMirrorForPin () {
+    return null
+  }
+
   pinIsBeingTracked () {
     return false
   }

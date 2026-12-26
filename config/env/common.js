@@ -505,6 +505,25 @@ export default {
     ? parseInt(process.env.LIGHTHOUSE_VERIFY_DELAY_MS)
     : 2000,
 
+  // Mirror retry queue tunables (Timer Controller). A failed Lighthouse mirror
+  // is retried with exponential backoff until mirrorRetryMaxTries, at which
+  // point an operator alert is emitted and manual attention is required.
+  mirrorRetryIntervalMs: process.env.MIRROR_RETRY_INTERVAL_MS
+    ? parseInt(process.env.MIRROR_RETRY_INTERVAL_MS)
+    : 60000 * 30, // 30 minutes
+  mirrorRetryBatchSize: process.env.MIRROR_RETRY_BATCH_SIZE
+    ? parseInt(process.env.MIRROR_RETRY_BATCH_SIZE)
+    : 10,
+  mirrorRetryMaxTries: process.env.MIRROR_RETRY_MAX_TRIES
+    ? parseInt(process.env.MIRROR_RETRY_MAX_TRIES)
+    : 3,
+  mirrorRetryBaseDelayMs: process.env.MIRROR_RETRY_BASE_DELAY_MS
+    ? parseInt(process.env.MIRROR_RETRY_BASE_DELAY_MS)
+    : 60000 * 5, // 5 minutes; nextMirrorRetryAt = now + base * 2^(tries-1)
+  mirrorRetryMaxDelayMs: process.env.MIRROR_RETRY_MAX_DELAY_MS
+    ? parseInt(process.env.MIRROR_RETRY_MAX_DELAY_MS)
+    : 60000 * 60 * 24, // 24 hours
+
   // Periodic pin retry tunables (Timer Controller + download queue)
   pinRetryBatchSize: process.env.PIN_RETRY_BATCH_SIZE
     ? parseInt(process.env.PIN_RETRY_BATCH_SIZE)

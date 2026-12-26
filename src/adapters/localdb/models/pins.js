@@ -48,6 +48,13 @@ const Pin = new mongoose.Schema({
   // failure never affects the local pin.
   lighthouseStatus: { type: String, default: null },
   lighthouseCid: { type: String, default: null }, // CID confirmed on Lighthouse
+  // Mirror retry queue bookkeeping. mirrorTries counts failed Lighthouse mirror
+  // attempts since the last success (reset to 0 on success). lastMirrorAttempt
+  // is the ms epoch of the last mirror attempt, and nextMirrorRetryAt is the
+  // ms epoch when the next retry becomes eligible (0 = immediately eligible).
+  mirrorTries: { type: Number, default: 0 },
+  lastMirrorAttempt: { type: Number, default: null }, // ms epoch of last mirror attempt
+  nextMirrorRetryAt: { type: Number, default: 0 }, // ms epoch; 0 = immediately eligible
   claimTxids: { type: Array, default: [] },
   // Legacy name (frozen key): accumulates superseded BCH payment txids.
   pobTxids: { type: Array, default: [] }

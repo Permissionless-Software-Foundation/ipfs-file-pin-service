@@ -43,6 +43,8 @@ const LIGHTHOUSE_DEFAULT_UPLOAD_URL = 'https://upload.lighthouse.storage'
 const LIGHTHOUSE_DEFAULT_GATEWAY = 'https://gateway.lighthouse.storage/ipfs/'
 const LIGHTHOUSE_DEFAULT_VERIFY_ATTEMPTS = 3
 const LIGHTHOUSE_DEFAULT_VERIFY_DELAY_MS = 2000
+const LIGHTHOUSE_DEFAULT_MIRROR_RETRY_BASE_DELAY_MS = 60000 * 5
+const LIGHTHOUSE_DEFAULT_MIRROR_RETRY_MAX_DELAY_MS = 60000 * 60 * 24
 const LIGHTHOUSE_ADD_QUERY = 'cid-version=1&raw-leaves=true&pin=true'
 
 // hasBlock possession proof (docs/requirements-pin-integrity-scoring.md §3 T3).
@@ -185,11 +187,13 @@ class IpfsUseCases {
     this.getUnprocessedPins = this.getUnprocessedPins.bind(this)
     this.pinLocalFile = this.pinLocalFile.bind(this)
     this._mirrorToLighthouse = this._mirrorToLighthouse.bind(this)
+    this.retryMirrorForPin = this.retryMirrorForPin.bind(this)
     this._lighthouseUpload = this._lighthouseUpload.bind(this)
     this._lighthouseFetch = this._lighthouseFetch.bind(this)
     this._lighthouseVerify = this._lighthouseVerify.bind(this)
     this._lighthouseVerifyOnce = this._lighthouseVerifyOnce.bind(this)
     this._lighthouseGatewayUrl = this._lighthouseGatewayUrl.bind(this)
+    this._lighthouseCacheBustUrl = this._lighthouseCacheBustUrl.bind(this)
     this._parseAddedCid = this._parseAddedCid.bind(this)
     this._lighthouseResponseCid = this._lighthouseResponseCid.bind(this)
     this._sleep = this._sleep.bind(this)
@@ -1228,8 +1232,9 @@ class IpfsUseCases {
   // recorded on the pin model; it can not fail or roll back the local pin.
   //
   // Returns null when disabled, otherwise { status, lighthouseCid } where
-  // status is 'uploaded' or 'error'.
-  async _mirrorToLighthouse (cid, fileSize, pinData = null) {
+  // status is 'uploaded' or 'error'. `options.bustCache` appends a cache-busting
+  // query param to every gateway verification attempt (used by retries).
+  async _mirrorToLighthouse (cid, fileSize, pinData = null, options = {}) {
     const apiKey = this.config.lighthouseApiKey
     // Feature is fully optional. No key set -> nothing happens.
     if (!apiKey) return null
@@ -1245,7 +1250,7 @@ class IpfsUseCases {
         throw new Error(`Lighthouse reported CID ${reportedCid}, expected ${cid}`)
       }
 
-      await this._lighthouseVerify(cid, fileSize)
+      await this._lighthouseVerify(cid, fileSize, options)
       result = { status: 'uploaded', lighthouseCid: cid }
       console.log(`Mirrored ${cid} to Lighthouse (${fileSize} bytes) and verified it via the gateway.`)
     } catch (err) {
@@ -1253,12 +1258,29 @@ class IpfsUseCases {
       result = { status: 'error' }
     }
 
-    // Best-effort: record the mirror result on the pin model. A failure here
-    // must not affect the local pin either.
+    // Best-effort: record the mirror result and retry bookkeeping on the pin
+    // model. A failure here must not affect the local pin either.
     if (pinData) {
       try {
+        const nowMs = Date.now()
         pinData.lighthouseStatus = result.status
-        if (result.lighthouseCid) pinData.lighthouseCid = result.lighthouseCid
+        pinData.lastMirrorAttempt = nowMs
+
+        if (result.status === 'uploaded') {
+          pinData.mirrorTries = 0
+          pinData.nextMirrorRetryAt = 0
+          if (result.lighthouseCid) pinData.lighthouseCid = result.lighthouseCid
+        } else {
+          const tries = (pinData.mirrorTries || 0) + 1
+          const baseDelay = this.config.mirrorRetryBaseDelayMs || LIGHTHOUSE_DEFAULT_MIRROR_RETRY_BASE_DELAY_MS
+          const maxDelay = this.config.mirrorRetryMaxDelayMs || LIGHTHOUSE_DEFAULT_MIRROR_RETRY_MAX_DELAY_MS
+          // Cap the exponent so the exponential stays within numeric range.
+          const exponent = Math.min(Math.max(tries - 1, 0), 30)
+          const delayMs = Math.min(baseDelay * Math.pow(2, exponent), maxDelay)
+          pinData.mirrorTries = tries
+          pinData.nextMirrorRetryAt = nowMs + delayMs
+        }
+
         if (typeof pinData.save === 'function') await pinData.save()
       } catch (err) {
         console.warn(`Could not record Lighthouse status for ${cid}: ${this._errMessage(err)}`)
@@ -1266,6 +1288,50 @@ class IpfsUseCases {
     }
 
     return result
+  }
+
+  // Retry a failed Lighthouse mirror for one pin model. This is called by the
+  // Timer Controller's retryMirror(). Returns the mirror result object, or a
+  // { status: 'skipped', reason } object when a guard prevents the attempt.
+  // This method never throws.
+  async retryMirrorForPin (pinData = {}) {
+    try {
+      if (!pinData || !pinData.cid) {
+        return { status: 'skipped', reason: 'missing-cid' }
+      }
+      if (this.pinIsBeingTracked(pinData.cid)) {
+        return { status: 'skipped', reason: 'in-flight' }
+      }
+      if (!this.config.lighthouseApiKey) {
+        return { status: 'skipped', reason: 'no-api-key' }
+      }
+      if (pinData.dataPinned !== true || pinData.validClaim !== true) {
+        return { status: 'skipped', reason: 'not-pinned' }
+      }
+      if (pinData.lighthouseStatus === 'uploaded') {
+        return { status: 'skipped', reason: 'already-uploaded' }
+      }
+
+      const maxTries = Number.isFinite(this.config.mirrorRetryMaxTries)
+        ? this.config.mirrorRetryMaxTries
+        : 3
+      if ((pinData.mirrorTries || 0) >= maxTries) {
+        return { status: 'skipped', reason: 'exhausted' }
+      }
+      if ((pinData.nextMirrorRetryAt || 0) > Date.now()) {
+        return { status: 'skipped', reason: 'not-due' }
+      }
+
+      return await this._mirrorToLighthouse(
+        pinData.cid,
+        pinData.fileSize,
+        pinData,
+        { bustCache: true }
+      )
+    } catch (err) {
+      console.warn(`retryMirrorForPin failed for CID ${pinData && pinData.cid}: ${this._errMessage(err)}`)
+      return { status: 'error' }
+    }
   }
 
   // Upload bytes that are already in the local blockstore.
@@ -1352,23 +1418,46 @@ class IpfsUseCases {
 
   // Confirm the gateway serves the file we just uploaded, retrying briefly
   // while the CDN propagates the new CID. Throws once all attempts fail.
-  async _lighthouseVerify (cid, sizeBytes) {
+  //
+  // When options.bustCache is true, every attempt appends a cache-busting query
+  // param so a stale negative-cached response cannot hide a healed copy. After
+  // a busted-verify success, one bare-URL check is still made: if it fails, the
+  // mirror is still a success (the busted 200 + byte-exact check is the
+  // evidence) but a warning is logged because the CDN may still be stale.
+  async _lighthouseVerify (cid, sizeBytes, options = {}) {
     const attempts = Number.isFinite(this.config.lighthouseVerifyAttempts)
       ? this.config.lighthouseVerifyAttempts
       : LIGHTHOUSE_DEFAULT_VERIFY_ATTEMPTS
     const delayMs = Number.isFinite(this.config.lighthouseVerifyDelayMs)
       ? this.config.lighthouseVerifyDelayMs
       : LIGHTHOUSE_DEFAULT_VERIFY_DELAY_MS
-    const url = this._lighthouseGatewayUrl(cid)
+    const bustCache = !!(options && options.bustCache)
+    const bareUrl = this._lighthouseGatewayUrl(cid)
     let reason = 'no response'
 
     for (let attempt = 1; attempt <= attempts; attempt++) {
+      const url = bustCache ? this._lighthouseCacheBustUrl(bareUrl) : bareUrl
       reason = await this._lighthouseVerifyOnce(url, sizeBytes)
-      if (reason === null) return true
+      if (reason === null) {
+        if (!bustCache) return true
+
+        // Busted 200 + byte-exact is already the evidence of a healed mirror.
+        const bareReason = await this._lighthouseVerifyOnce(bareUrl, sizeBytes)
+        if (bareReason !== null) {
+          console.warn(`Lighthouse gateway verified ${cid} with a cache-buster, but the bare URL still returned ${bareReason}. The CDN may still serve a stale cached response at the bare URL.`)
+        }
+        return true
+      }
       if (attempt < attempts) await this._sleep(delayMs)
     }
 
     throw new Error(`Lighthouse gateway could not retrieve ${cid}: ${reason}`)
+  }
+
+  // Append a cache-busting query param, preserving any existing query string.
+  _lighthouseCacheBustUrl (url) {
+    const separator = String(url).includes('?') ? '&' : '?'
+    return `${url}${separator}nocache=${Date.now()}`
   }
 
   // Returns null when the file is retrievable, or a reason string when it is not.
